@@ -1,0 +1,464 @@
+# -*- coding: utf-8 -*-
+"""
+Inventory / Demand & Restock Planner — per-SKU (WEEKLY, Chủ nhật). Bản CLOUD.
+
+DATA (đọc từ Supabase + Jodoo, không DuckDB/stock.json/Claude):
+- Số bán tuần : Supabase RPC inv_weekly_sku (MV refresh hằng ngày).
+- Tồn kho     : Jodoo (Sellerboard Inventory qua email, refresh hằng ngày).
+- NCC/ETA     : Supabase bảng inventory_planning (đọc + ghi).
+
+LOGIC (giữ nguyên bản local):
+- History = tuần TRỌN; tuần hiện tại = cột forecast đầu (không dùng actual dở dang).
+- Forecast: Auto(YoY↔EWMA)/YoY(3 tuần)/TB trượt/Tuyến tính/EWMA/Holt-Winters(guard ≥104 tuần).
+- Tồn kho: FBA+Reserved bán ngay; In-transfer/AWD/Khác về sau ~1 tuần (arrive_wk); NCC theo ETA.
+- Restock: Đặt trước = ngày hết hàng − lead time.
+"""
+import datetime
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+import data_sources as ds
+
+DAYS = 7
+LABEL = "%d/%m"
+
+# ─────────────────────────── Data (cache theo SKU) ──────────────────────────
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_weekly(sku):
+    return ds.load_weekly(sku)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_product(sku):
+    return ds.load_product(sku)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_stock(sku):
+    return ds.load_stock(sku)
+
+FC_NOTES = {
+    "Auto (YoY ↔ EWMA)":
+        "**Khuyến nghị (mặc định).** Mỗi tuần dự báo: **CÓ** data năm ngoái → dùng **YoY** (bắt mùa vụ); "
+        "**CHƯA** có (hàng mới <1 năm, hoặc tuần vượt khỏi vùng có năm ngoái) → dùng **EWMA** (mức gần đây). "
+        "Tự chuyển dần sang YoY khi SKU tích đủ data năm ngoái — không phải đổi tay.",
+    "Mùa vụ năm trước (YoY)":
+        "Lấy **units cùng tuần năm trước × tỷ lệ YoY** (= tổng units 6 tuần trọn gần ÷ cùng kỳ năm trước). "
+        "Bắt mùa vụ (Valentine…). Cần có data năm trước.",
+    "TB trượt (4 tuần)":
+        "**Trung bình units 4 tuần trọn gần nhất**, giữ phẳng cho mọi tuần tới. "
+        "Đơn giản, hợp sản phẩm ổn định; KHÔNG bắt mùa vụ/xu hướng.",
+    "Xu hướng tuyến tính":
+        "**Hồi quy tuyến tính** (đường thẳng y=a·t+b) trên ≤26 tuần gần, kéo dài ra tương lai. "
+        "Bắt đà tăng/giảm đều; KHÔNG bắt mùa vụ.",
+    "EWMA (TB mũ)":
+        "**Trung bình có trọng số mũ** (span 4) — tuần gần quan trọng hơn tuần xa. "
+        "Mượt, phản ứng nhanh mức hiện tại; giữ phẳng về sau.",
+    "Holt-Winters":
+        "**Exponential Smoothing** học đồng thời **mức + đà + mùa vụ** (seasonal_periods 52 nếu đủ ~2 năm data). "
+        "Bài bản nhất; cần nhiều lịch sử, thiếu thì tự lùi về xu hướng.",
+}
+
+# ─────────────────────────── Forecast ───────────────────────────────────────
+def yoy_map(full, col):
+    return {(r["wk"] + pd.Timedelta(days=364)).strftime("%Y-%m-%d"): r[col] for _, r in full.iterrows()}
+
+def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth):
+    y = comp["units"].astype(float).values
+    recent = float(np.mean(y[-4:])) if len(y) else 0.0
+    note = None
+    def yoy_vals():
+        o = []
+        for d in fut_dates:
+            lv = yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d"))
+            o.append(float(lv)*yoy_ratio if (lv is not None and pd.notna(lv) and yoy_ratio) else recent)
+        return o
+    ew = float(pd.Series(y).ewm(span=4).mean().iloc[-1]) if len(y) else recent
+    out = []
+    if method.startswith("Holt-Winters"):
+        ok = False
+        if len(y) >= 104:
+            try:
+                from statsmodels.tsa.holtwinters import ExponentialSmoothing
+                fc = ExponentialSmoothing(y, trend="add", seasonal="add", seasonal_periods=52,
+                                          initialization_method="estimated").fit().forecast(len(fut_dates))
+                fc = [float(v) for v in fc]
+                band = 3*float(np.max(y[-8:])) if len(y) >= 8 else 1e12
+                if min(fc) >= 0 and max(fc) <= band:
+                    out, ok = fc, True
+            except Exception:
+                pass
+        if not ok:
+            note = (f"Holt-Winters chưa đáng tin cho SKU này (cần ≥104 tuần liên tục & mùa vụ ổn; "
+                    f"hiện {len(y)} tuần) → tự động dùng Auto (YoY↔EWMA).")
+            method = "Auto (YoY ↔ EWMA)"
+    if method.startswith("Auto"):
+        for d in fut_dates:
+            lv = yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d"))
+            out.append(float(lv)*yoy_ratio if (lv is not None and pd.notna(lv) and yoy_ratio) else ew)
+    elif method.startswith("Xu hướng"):
+        n = min(len(y), 26)
+        if n >= 2:
+            a, b = np.polyfit(np.arange(n), y[-n:], 1)
+            out = [max(0, float(a*(n+i)+b)) for i in range(len(fut_dates))]
+        else: out = [recent]*len(fut_dates)
+    elif method.startswith("TB trượt"):
+        out = [recent]*len(fut_dates)
+    elif method.startswith("EWMA"):
+        out = [ew]*len(fut_dates)
+    elif method.startswith("Mùa vụ"):
+        out = yoy_vals()
+    if not out: out = [recent]*len(fut_dates)
+    return [round(v*((1+growth/100)**i), 0) for i, v in enumerate(out)], note
+
+# ─────────────────────────── UI ─────────────────────────────────────────────
+st.title("📦 Demand & Restock Planner")
+
+with st.sidebar:
+    st.header("Cấu hình")
+    sku = st.text_input("SKU", value="XB-LZXO-ZRDE").strip()
+    n_hist = st.slider("Số TUẦN quá khứ hiển thị", 4, 40, 12)
+    n_fut  = st.slider("Số TUẦN dự phóng", 2, 26, 12)
+
+    st.divider(); st.header("Inventory Planner")
+    sd = load_stock(sku) if sku else {}
+    st.caption(("Sellerboard qua Jodoo, " + str(sd.get("as_of", "?")) if sd
+                else "⚠️ chưa có số tồn kho cho SKU này trong Jodoo.")
+               + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")
+    a, b = st.columns(2)
+    fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
+    reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
+                              help="⚠️ Jodoo = full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
+    c, e = st.columns(2)
+    transfer = c.number_input("In-transfer", 0, value=int(sd.get("transfer", 0)), step=10, key=f"tr_{sku}")
+    awd      = e.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
+    _pl = ds.load_plan(sku) if sku else {}
+    g, h = st.columns(2)
+    other    = g.number_input("Khác", 0, value=int(sd.get("other", 0)), step=10, key=f"ot_{sku}",
+                              help="inbound/3PL/sản xuất (Jodoo xấp xỉ = sent_to_awd)")
+    onorder  = h.number_input("NCC (PO)", 0, value=int(_pl.get("onorder", sd.get("onorder", 0))), step=50,
+                              key=f"po_{sku}", help="đơn đặt nhà cung cấp (tự lưu)")
+    j, l = st.columns(2)
+    _eta_def = datetime.date.fromisoformat(_pl["onorder_eta"]) if _pl.get("onorder_eta") else datetime.date(2027, 1, 15)
+    onorder_eta = j.date_input("ETA lô PO", value=_eta_def, key=f"eta_{sku}")
+    arrive_wk = l.number_input("Về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
+                               help="In-transfer/AWD/Khác vào kho sau mấy tuần")
+    if _pl.get("onorder") != int(onorder) or _pl.get("onorder_eta") != onorder_eta.isoformat():
+        try:
+            ds.save_plan(sku, onorder, onorder_eta)
+        except Exception as _ex:
+            st.warning(f"Chưa lưu được NCC/ETA: {_ex}")
+    if onorder > 0 and onorder_eta < datetime.date.today():
+        st.warning(f"⚠️ ETA lô NCC ({onorder_eta:%d/%m/%y}) ĐÃ QUA — kiểm tra hàng về chưa / cập nhật lại ETA.")
+    avail_now = fba+reserved+transfer+awd+other
+    st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
+    if sd.get("velocity_sb"):
+        st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày · "
+                   + (f"restock {int(sd.get('reorder_qty', 0)):,}u trước {sd.get('reorder_date')}"
+                      if sd.get("reorder_qty") else "chưa cần restock"))
+    if fba+reserved == 0:
+        st.warning("Bán-được-ngay (FBA+Reserved) = 0 → cháy hàng, chờ lô đang về.")
+
+    st.divider(); st.header("Forecast")
+    method = st.selectbox("Phương pháp (seed Total unit)", list(FC_NOTES.keys()))
+    with st.popover("❓ Giải thích các phương pháp dự báo", width="stretch"):
+        st.markdown("#### Các phương pháp dự báo")
+        for _n, _d in FC_NOTES.items():
+            st.markdown(f"**{_n}**  \n{_d}")
+    growth = st.number_input("Điều chỉnh %/tuần (overlay)", -100.0, 500.0, 0.0, step=5.0)
+    fut_price_in = st.number_input("Giá BQ tương lai ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
+    fut_tacos = st.number_input("TACoS giả định %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
+    st.divider(); st.header("Restock (khi nào đặt, đặt bao nhiêu)")
+    st.caption("Lead time = ngày từ lúc đặt tới khi vào bán được. Target = muốn luôn đủ hàng bán bao nhiêu ngày. "
+               "→ ra 'Đặt ~ Xu' và 'phải đặt trước ngày…'")
+    r1, r2 = st.columns(2)
+    lead_time = r1.number_input("Lead time (ngày)", 0, value=45, step=5)
+    target_cover = r2.number_input("Target cover (ngày)", 0, value=60, step=5)
+
+if not sku:
+    st.info("Nhập SKU ở thanh bên để bắt đầu."); st.stop()
+full = load_weekly(sku)
+info = load_product(sku)
+if full.empty:
+    st.error(f"Không có dữ liệu số bán cho SKU `{sku}`."); st.stop()
+full["wk"] = pd.to_datetime(full["wk"]); full = full.sort_values("wk").reset_index(drop=True)
+_idx = pd.date_range(full["wk"].min(), full["wk"].max(), freq="7D")
+full = full.set_index("wk").reindex(_idx).rename_axis("wk").reset_index()
+for _c in ["units", "ppc_units", "org_units", "sales", "spend"]:
+    full[_c] = pd.to_numeric(full[_c], errors="coerce").fillna(0)
+today = pd.Timestamp(datetime.date.today())
+full["partial"] = (full["wk"] <= today) & (today < full["wk"] + pd.Timedelta(days=DAYS))
+full["price"] = full["sales"]/full["units"].replace(0, pd.NA)
+full["tacos"] = full["spend"]/full["sales"].replace(0, pd.NA)*100
+yoy_u = yoy_map(full, "units"); yoy_s = yoy_map(full, "spend")
+yoy_sales = yoy_map(full, "sales"); yoy_price = yoy_map(full, "price")
+comp = full[~full["partial"]]
+hist = comp.tail(n_hist).reset_index(drop=True)
+
+st.markdown(f"**{sku}** · `{info.get('asin','?')}` · {info.get('product_name','?')} · "
+            f"{info.get('brand','?')} / {info.get('product_line','?')} · {info.get('status','?')}")
+st.caption(f"Số bán: Supabase (MV refresh hằng ngày) · Tồn kho: Jodoo as-of {sd.get('as_of','?')} · "
+           "data tự cập nhật, không cần bấm nút.")
+
+def tail_mean(col, src=comp):
+    s = src[col].dropna().tail(4); return float(s.mean()) if len(s) else 0.0
+base_p = fut_price_in if fut_price_in > 0 else tail_mean("price")
+base_t = fut_tacos if fut_tacos > 0 else tail_mean("tacos")
+r_now = r_ly = 0.0
+for _, r in comp.tail(3).iterrows():
+    lv = yoy_u.get(r["wk"].strftime("%Y-%m-%d"))
+    if lv and pd.notna(lv): r_now += r["units"]; r_ly += lv
+yoy_ratio = (r_now/r_ly) if r_ly else None
+
+def _sunday(d): return d - datetime.timedelta(days=(d.weekday()+1) % 7)
+cur_wk = pd.Timestamp(_sunday(datetime.date.today()))
+fut_dates = [cur_wk + i*pd.Timedelta(days=DAYS) for i in range(n_fut)]
+fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth)
+fut_labels = [pd.Timestamp(d).strftime(LABEL) for d in fut_dates]
+
+# ── Lưới tương lai (1 bảng, sửa được) + unit/ngày
+st.markdown("### ✏️ Lưới tương lai — sửa được")
+st.info("**" + method + "** — " + FC_NOTES[method])
+if fc_note: st.warning("⚠️ " + fc_note)
+_cur = full[full["wk"] == cur_wk]
+cur_price = float(_cur["sales"].iloc[0]/_cur["units"].iloc[0]) if (len(_cur) and _cur["units"].iloc[0] > 0) else base_p
+prices = [cur_price] + [base_p]*(n_fut-1)
+seed = pd.DataFrame(
+    [[f"{int(v)}" for v in fc_units],
+     [f"{p:.2f}" for p in prices],
+     [f"{fc_units[i]*prices[i]*base_t/100:.0f}" for i in range(n_fut)],
+     [""]*n_fut],
+    index=["Total unit", "Giá ($)", "Spend ($)", "Note"], columns=fut_labels)
+ed_key = f"ed|{sku}|{n_fut}|{method}|{growth}|{base_p:.2f}|{base_t:.2f}|{cur_price:.2f}"
+fut_edit = st.data_editor(seed, width="stretch", key=ed_key)
+def num(row, i):
+    try: return float(str(fut_edit.iloc[row, i]).replace(",", "") or 0)
+    except Exception: return 0.0
+uday = pd.DataFrame([[f"{num(0,i)/DAYS:.1f}" for i in range(n_fut)]], index=["unit/ngày"], columns=fut_labels)
+st.dataframe(uday, width="stretch")
+
+# ── chiếu tương lai
+remain = {"FBA": float(fba), "Reserved": float(reserved), "In-transfer": 0.0, "AWD": 0.0, "Khác": 0.0, "NCC": 0.0}
+incoming_soon = {"In-transfer": float(transfer), "AWD": float(awd), "Khác": float(other)}
+order = ["FBA", "Reserved", "In-transfer", "AWD", "Khác", "NCC"]
+proj = []; stockout = None
+for i, d in enumerate(fut_dates):
+    tot = num(0, i); price = num(1, i); spd = num(2, i); note = str(fut_edit.iloc[3, i] or "")
+    if i == int(arrive_wk):
+        for nm, q in incoming_soon.items(): remain[nm] += q
+    if onorder and d.date() <= onorder_eta < (d+pd.Timedelta(days=DAYS)).date(): remain["NCC"] += onorder
+    total_before = sum(remain.values()); sold = tot
+    for nm in order:
+        take = min(remain[nm], sold); remain[nm] -= take; sold -= take
+    if sold > 0 and stockout is None:
+        frac = total_before/tot if tot else 0; stockout = (d+pd.Timedelta(days=DAYS*frac)).date()
+    rec = dict(wk=d, units=tot, sales=tot*price, price=price, spend=spd,
+               tacos=(spd/(tot*price)*100 if tot*price else np.nan), note=note,
+               total_rem=max(sum(remain.values()), 0))
+    for nm in order: rec["L_"+nm] = max(remain[nm], 0)
+    proj.append(rec)
+proj_df = pd.DataFrame(proj)
+
+sellable_now = fba + reserved
+base_v = tail_mean("units")/DAYS
+so = stockout or (datetime.date.today()+datetime.timedelta(days=round(avail_now/base_v)) if base_v else None)
+days_cover = (so - datetime.date.today()).days if so else None
+reorder_by = (so - datetime.timedelta(days=lead_time)) if so else None
+need_qty = max(0, round(target_cover*base_v - avail_now))
+k = st.columns(5)
+k[0].metric("Velocity gần", f"{base_v:.1f} u/ngày")
+k[1].metric("Bán được ngay", f"{sellable_now:,}", help="FBA + Reserved (bán được ngay)")
+k[2].metric("Days of cover", f"{days_cover} ngày" if days_cover is not None else "—",
+            help="tới ngày hết hàng (đã tính lô đang về)")
+k[3].metric("Dự kiến hết hàng", so.strftime("%d/%m/%Y") if so else "còn hàng")
+k[4].metric(f"Đặt ~ (phủ {target_cover}d)", f"{need_qty:,} u",
+            help=f"Đặt trước {reorder_by.strftime('%d/%m/%Y')}" if reorder_by else None)
+
+c1, c2, c3 = st.columns([1, 1, 2])
+unit_mode = c1.selectbox("▾ Unit", ["Gộp", "Tách PPC+Organic"])
+stock_mode = c2.selectbox("▾ Tồn kho", ["Gọn (tổng còn lại)", "Chi tiết các lớp"])
+anchor = c3.date_input("Mốc TACoS lũy kế", value=hist["wk"].min().date())
+
+tl = pd.concat([hist[["wk", "spend", "sales"]], proj_df[["wk", "spend", "sales"]]], ignore_index=True).sort_values("wk")
+a_ts = pd.Timestamp(anchor); tl["w"] = tl["wk"] >= a_ts
+tl["cs"] = (tl["spend"]*tl["w"]).cumsum(); tl["cv"] = (tl["sales"]*tl["w"]).cumsum()
+tl["tc"] = tl["cs"]/tl["cv"].replace(0, pd.NA)*100
+cum = {pd.Timestamp(w).strftime("%Y-%m-%d"): v for w, v in zip(tl["wk"], tl["tc"])}
+
+# ── LƯỚI HEATMAP
+def fval(v, kind):
+    try:
+        if v is None or pd.isna(v): return None
+    except Exception: pass
+    return float(v)
+def ftxt(v, kind):
+    if v is None: return ""
+    if kind == "int": return f"{v:,.0f}"
+    if kind == "$":   return f"${v:,.2f}"
+    if kind == "$0":  return f"${v:,.0f}"
+    if kind == "%":   return f"{v:.1f}%"
+    return str(v)
+def heat(v, lo, hi, base=(31, 78, 121)):
+    if v is None or hi <= lo: return ""
+    t = max(0, min(1, (v-lo)/(hi-lo)))
+    r = int(255+(base[0]-255)*t); g = int(255+(base[1]-255)*t); b = int(255+(base[2]-255)*t)
+    fgc = "#fff" if t > 0.6 else "#222"
+    return f"background:rgb({r},{g},{b});color:{fgc}"
+
+def gv_units(rec, where, wk): return fval(rec.get("units"), "int")
+def gv_ly_u(rec, where, wk): return fval(yoy_u.get(wk), "int")
+def gv_spend(rec, where, wk): return fval(rec.get("spend"), "$0")
+def gv_ly_s(rec, where, wk): return fval(yoy_s.get(wk), "$0")
+def gv_price(rec, where, wk): return fval(rec.get("price"), "$")
+def gv_ly_price(rec, where, wk): return fval(yoy_price.get(wk), "$")
+def gv_sales(rec, where, wk): return fval(rec.get("sales"), "$0")
+def gv_ly_sales(rec, where, wk): return fval(yoy_sales.get(wk), "$0")
+def gv_tacos(rec, where, wk): return fval(rec.get("tacos"), "%")
+def gv_cum(rec, where, wk): return fval(cum.get(wk), "%")
+def gv_rem(rec, where, wk): return fval(rec.get("total_rem"), "int") if where == "fut" else None
+def gv_layer(nm):
+    return lambda rec, where, wk: (fval(rec.get("L_"+nm), "int") if where == "fut" else None)
+def gv_ppc(rec, where, wk): return fval(rec.get("ppc_units"), "int") if where == "past" else None
+def gv_org(rec, where, wk): return fval(rec.get("org_units"), "int") if where == "past" else None
+
+rows = [("Tổng tồn còn lại", gv_rem, "int", "stock")]
+active = [nm for nm, q in [("FBA", fba), ("Reserved", reserved), ("In-transfer", transfer),
+                           ("AWD", awd), ("Khác", other)] if q > 0]
+if onorder > 0: active.append("NCC")
+if stock_mode.startswith("Chi tiết"):
+    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD",
+           "Khác": "Khác", "NCC": "Đang đặt NCC"}
+    for nm in order:
+        if nm in active: rows.append(("  • "+nmp[nm], gv_layer(nm), "int", "stock"))
+rows.append(("Total unit — hiện tại", gv_units, "int", "unit"))
+if unit_mode.startswith("Tách"):
+    rows += [("  • PPC unit", gv_ppc, "int", "unit"), ("  • Organic unit", gv_org, "int", "unit")]
+rows.append(("Total unit — năm ngoái", gv_ly_u, "int", "unit"))
+rows += [("Total sales — hiện tại", gv_sales, "$0", "sales"),
+         ("Total sales — năm ngoái", gv_ly_sales, "$0", "sales"),
+         ("Spend — hiện tại", gv_spend, "$0", "spend"),
+         ("Spend — năm ngoái", gv_ly_s, "$0", "spend"),
+         ("TACoS kỳ", gv_tacos, "%", "tacos"),
+         ("TACoS lũy kế", gv_cum, "%", "tacos"),
+         ("Giá BQ — hiện tại", gv_price, "$", "noheat"),
+         ("Giá BQ — năm ngoái", gv_ly_price, "$", "noheat")]
+
+labels_all = list(hist["wk"]) + list(proj_df["wk"])
+recs_all = [("past", r) for _, r in hist.iterrows()] + [("fut", r) for _, r in proj_df.iterrows()]
+grp_vals = {}
+cellcache = {}
+for disp, gv, kind, grp in rows:
+    for (where, rec) in recs_all:
+        wk = pd.Timestamp(rec["wk"]).strftime("%Y-%m-%d")
+        v = gv(rec, where, wk); cellcache[(disp, wk)] = (v, kind)
+        if v is not None: grp_vals.setdefault(grp, []).append(v)
+grp_lo = {g: min(v) for g, v in grp_vals.items()}; grp_hi = {g: max(v) for g, v in grp_vals.items()}
+
+past_labels = [pd.Timestamp(r["wk"]).strftime(LABEL)+("*" if r["partial"] else "") for _, r in hist.iterrows()]
+th_past = "".join(f'<th>{l}</th>' for l in past_labels)
+th_fut = "".join(f'<th class="{"cur sep" if i == 0 else "fu"}">{l}</th>' for i, l in enumerate(fut_labels))
+html = ['<style>',
+        '.ipwrap{overflow-x:auto;max-width:100%;border:1px solid #d9d9d9}',
+        '.ipg{border-collapse:collapse;font-size:12px;font-family:Segoe UI,Arial}',
+        '.ipg td,.ipg th{border:1px solid #e3e3e3;padding:3px 7px;text-align:right;white-space:nowrap}',
+        '.ipg th{background:#f2f2f2;position:sticky;top:0}.ipg th.fu{background:#1f4e79;color:#fff}'
+        '.ipg th.cur{background:#c47f17;color:#fff}',
+        '.ipg td.m,.ipg th.m{text-align:left;font-weight:600;background:#fafafa;position:sticky;left:0;z-index:2}',
+        '.ipg th.m{z-index:3}.ipg td.sep,.ipg th.sep{border-left:2px solid #1f4e79}',
+        '</style><div class="ipwrap"><table class="ipg"><thead><tr><th class="m">chỉ số \\ tuần</th>',
+        th_past, th_fut, '</tr></thead><tbody>']
+for disp, gv, kind, grp in rows:
+    lo, hi = grp_lo.get(grp, 0), grp_hi.get(grp, 0)
+    tds = [f'<td class="m">{disp}</td>']
+    for col, (where, rec) in enumerate(recs_all):
+        wk = pd.Timestamp(rec["wk"]).strftime("%Y-%m-%d")
+        v, _ = cellcache[(disp, wk)]
+        sep = ' sep' if (where == "fut" and rec["wk"] == proj_df["wk"].iloc[0]) else ''
+        style = heat(v, lo, hi) if grp != "noheat" else ""
+        tds.append(f'<td class="{sep.strip()}" style="{style}">{ftxt(v, kind)}</td>')
+    html.append("<tr>"+"".join(tds)+"</tr>")
+html.append("</tbody></table></div>")
+st.markdown("### Lưới chỉ số × thời gian (heatmap theo dòng)")
+st.caption("Tuần CN→CN · history = tuần TRỌN · header CAM = tuần hiện tại (điểm giao thoa) · header XANH = forecast · "
+           "heatmap theo nhóm (nay & năm ngoái cùng thang); Giá BQ không heatmap · cuộn ngang, cột chỉ số dính trái")
+st.markdown("".join(html), unsafe_allow_html=True)
+
+st.markdown("### Khuyến nghị restock")
+c = st.columns(3)
+c[0].metric("Hết hàng (chiếu)", stockout.strftime("%d/%m/%Y") if stockout else "còn hàng toàn kỳ")
+c[1].metric("Phải đặt trước", reorder_by.strftime("%d/%m/%Y") if reorder_by else "—")
+c[2].metric(f"Đặt ~ phủ {target_cover}d", f"{need_qty:,} u")
+
+# ── CHARTS
+st.markdown("### Biểu đồ (có forecast)")
+px = hist["wk"]; fx = proj_df["wk"]
+_allx = list(px)+list(fx); _tv = _allx[::2]
+def xfmt(fig):
+    fig.update_xaxes(tickmode="array", tickvals=_tv,
+                     ticktext=[pd.Timestamp(d).strftime("%d/%m/%y") for d in _tv], tickangle=-45,
+                     range=[_allx[0]-pd.Timedelta(days=3), _allx[-1]+pd.Timedelta(days=3)])
+    return fig
+def line(fig, x, y, name, dash=None, color=None, fmt="{:.0f}", lab="all"):
+    txt = [(fmt.format(v) if (pd.notna(v) and (lab == "all" or (lab == "alt" and i % 2 == 0))) else "")
+           for i, v in enumerate(y)]
+    fig.add_trace(go.Scatter(x=x, y=y, name=name, mode="lines+markers+text",
+        text=txt, textposition="top center", textfont=dict(size=9), line=dict(dash=dash, color=color)))
+def nowline(fig): fig.add_vline(x=cur_wk, line_dash="dash", line_color="#c47f17")
+def ly_trace(fig, m, name):
+    fig.add_trace(go.Scatter(x=list(px)+list(fx),
+        y=[m.get(pd.Timestamp(d).strftime("%Y-%m-%d")) for d in list(px)+list(fx)],
+        name=name, mode="lines", line=dict(dash="dot", color="#b0b0b0")))
+
+LAYER_C = {"FBA": "#1f4e79", "Reserved": "#5b9bd5", "In-transfer": "#70ad47",
+           "AWD": "#ffc000", "Khác": "#a5a5a5", "NCC": "#c55a11"}
+def vmark(fig, x, color, text, y=1.0):
+    xs = pd.Timestamp(x); fig.add_vline(x=xs, line_color=color, line_dash="dash")
+    fig.add_annotation(x=xs, y=y, yref="paper", text=text, showarrow=False, yanchor="bottom",
+                       font=dict(color=color, size=10))
+figs = go.Figure()
+for nm in order:
+    if proj_df["L_"+nm].abs().sum() > 0:
+        figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=nm, mode="lines", stackgroup="one",
+            line=dict(width=0.5, color=LAYER_C[nm], shape="hv")))
+figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2",
+    mode="lines+markers", line=dict(color="#222", width=2)))
+figs.add_trace(go.Scatter(x=[px.iloc[-1]]+list(fx), y=[hist["units"].iloc[-1]]+list(proj_df["units"]),
+    name="Bán (dự báo)", yaxis="y2", mode="lines+markers", line=dict(color="#222", width=2, dash="dash")))
+tgt = target_cover*base_v
+if tgt > 0: figs.add_hline(y=tgt, line_dash="dot", line_color="#333",
+                          annotation_text=f"Target {target_cover}d ≈ {tgt:.0f}u", annotation_position="top left")
+vmark(figs, cur_wk, "#c47f17", "NOW")
+if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
+if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
+figs.update_layout(title="Tồn kho theo lớp (sau NOW, bậc thang) + Số bán (thực→dự báo)",
+                   height=400, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
+                   yaxis=dict(title="Tồn còn lại (u)"),
+                   yaxis2=dict(title="Bán/tuần (u)", overlaying="y", side="right", showgrid=False))
+st.plotly_chart(xfmt(figs), width="stretch")
+
+cc = st.columns(3)
+with cc[0]:
+    fig = go.Figure(); line(fig, px, hist["units"], "Thực", color="#1f4e79", lab="alt")
+    line(fig, fx, proj_df["units"], "Forecast", dash="dash", color="#e67e22", lab="all")
+    ly_trace(fig, yoy_u, "Năm ngoái"); nowline(fig)
+    fig.update_layout(title=f"Total unit — {method}", height=300, margin=dict(t=40, b=10),
+                      legend=dict(orientation="h", y=-0.3))
+    st.plotly_chart(xfmt(fig), width="stretch")
+with cc[1]:
+    figd = go.Figure(); line(figd, px, hist["spend"], "Thực", color="#2980b9", fmt="${:.0f}", lab="alt")
+    line(figd, fx, proj_df["spend"], "FC", dash="dash", color="#e67e22", fmt="${:.0f}", lab="all")
+    ly_trace(figd, yoy_s, "Năm ngoái"); nowline(figd)
+    figd.update_layout(title="Spend ($)", height=300, margin=dict(t=40, b=10),
+                       legend=dict(orientation="h", y=-0.3))
+    st.plotly_chart(xfmt(figd), width="stretch")
+with cc[2]:
+    figt = go.Figure(); line(figt, px, hist["tacos"], "Tuần", color="#8e44ad", fmt="{:.0f}%", lab="alt")
+    figt.add_trace(go.Scatter(x=list(px)+list(fx),
+        y=[cum.get(pd.Timestamp(w).strftime("%Y-%m-%d")) for w in list(px)+list(fx)],
+        name="Lũy kế", mode="lines", line=dict(color="#c0392b")))
+    nowline(figt)
+    figt.update_layout(title="TACoS %", height=300, margin=dict(t=40, b=10),
+                       legend=dict(orientation="h", y=-0.3))
+    st.plotly_chart(xfmt(figt), width="stretch")
+
+st.caption("Nguồn: Supabase (inv_weekly_sku, MV refresh hằng ngày) · Tồn kho Jodoo (Sellerboard qua email) · "
+           "Forecast theo phương pháp đã chọn (seed; sửa tay được).")

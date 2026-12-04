@@ -1,0 +1,14 @@
+# secrets — KHÔNG BAO GIỜ commit
+.streamlit/secrets.toml
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# data local (bản cũ, không dùng trên cloud)
+data/
+*.duckdb
+*.json
+!.*.json

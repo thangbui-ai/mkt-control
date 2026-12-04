@@ -1,0 +1,172 @@
+# -*- coding: utf-8 -*-
+"""
+Nguồn data cho Inventory Planner bản CLOUD (không DuckDB / stock.json / Claude).
+
+- Số bán tuần  : Supabase RPC public.inv_weekly_sku(p_sku)  (jodoo_sales + fact_ads_daily, tuần CN, đã rải rollup)
+- Nhãn sản phẩm: Supabase public.multi_channel_products
+- Tồn kho      : Jodoo form (Sellerboard Inventory đổ qua email, refresh hằng ngày)
+- NCC/ETA      : Supabase public.inventory_planning (đọc + upsert)
+
+Cấu hình đọc từ st.secrets (khi chạy Streamlit) HOẶC biến môi trường (khi test).
+  [supabase] url, service_key     | SUPABASE_URL, SUPABASE_SERVICE_KEY
+  [jodoo]    base_url, api_key, app_id, entry_id
+             | JODOO_BASE_URL, JODOO_API_KEY, JODOO_APP_ID, JODOO_ENTRY_ID
+"""
+import os
+import datetime
+import pandas as pd
+import requests
+
+
+# ─────────────────────────── config ────────────────────────────────────────
+def _cfg(section, key, default=None):
+    try:
+        import streamlit as st
+        if section in st.secrets and key in st.secrets[section]:
+            return st.secrets[section][key]
+    except Exception:
+        pass
+    return os.environ.get(f"{section.upper()}_{key.upper()}", default)
+
+
+def _sb_base():
+    url = (_cfg("supabase", "url") or "").rstrip("/")
+    key = _cfg("supabase", "service_key") or ""
+    return url, key
+
+
+def _sb_headers():
+    _, key = _sb_base()
+    return {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+
+# ─────────────────────────── số bán tuần (Supabase RPC) ─────────────────────
+WEEKLY_COLS = ["units", "ppc_units", "org_units", "sales", "spend"]
+
+
+def load_weekly(sku):
+    """Trả DataFrame cột: wk(datetime), units, ppc_units, org_units, sales, spend. Rỗng nếu không có."""
+    url, _ = _sb_base()
+    r = requests.post(f"{url}/rest/v1/rpc/inv_weekly_sku",
+                      headers=_sb_headers(), json={"p_sku": sku}, timeout=60)
+    r.raise_for_status()
+    df = pd.DataFrame(r.json() or [])
+    if df.empty:
+        return pd.DataFrame(columns=["wk"] + WEEKLY_COLS)
+    df["wk"] = pd.to_datetime(df["wk"])
+    for c in WEEKLY_COLS:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    return df.sort_values("wk").reset_index(drop=True)
+
+
+def load_product(sku):
+    """Nhãn sản phẩm: asin / product_name / product_line / brand / status. {} nếu không có."""
+    url, _ = _sb_base()
+    r = requests.get(f"{url}/rest/v1/multi_channel_products",
+                     headers=_sb_headers(),
+                     params={"sku": f"eq.{sku}",
+                             "select": "asin,product_name,product_line,brand,summarized_product_status",
+                             "limit": 1},
+                     timeout=30)
+    r.raise_for_status()
+    rows = r.json() or []
+    if not rows:
+        return {}
+    d = rows[0]
+    return {"asin": d.get("asin"), "product_name": d.get("product_name"),
+            "product_line": d.get("product_line"), "brand": d.get("brand"),
+            "status": d.get("summarized_product_status")}
+
+
+# ─────────────────────────── NCC/ETA (Supabase table) ──────────────────────
+def load_plan(sku):
+    """{onorder:int, onorder_eta:'YYYY-MM-DD'} hoặc {}."""
+    url, _ = _sb_base()
+    r = requests.get(f"{url}/rest/v1/inventory_planning",
+                     headers=_sb_headers(),
+                     params={"sku": f"eq.{sku}", "select": "onorder,onorder_eta", "limit": 1},
+                     timeout=30)
+    r.raise_for_status()
+    rows = r.json() or []
+    if not rows:
+        return {}
+    return {"onorder": int(rows[0].get("onorder") or 0),
+            "onorder_eta": rows[0].get("onorder_eta")}
+
+
+def save_plan(sku, onorder, eta):
+    """Upsert 1 dòng NCC/ETA. eta = datetime.date. Trả True nếu OK."""
+    url, _ = _sb_base()
+    body = [{"sku": sku, "onorder": int(onorder),
+             "onorder_eta": eta.isoformat() if eta else None,
+             "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
+    h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+    r = requests.post(f"{url}/rest/v1/inventory_planning",
+                      headers=h, params={"on_conflict": "sku"}, json=body, timeout=30)
+    r.raise_for_status()
+    return True
+
+
+# ─────────────────────────── tồn kho (Jodoo) ───────────────────────────────
+def _jodoo_date(s):
+    """'07.12.2026' → '2026-12-07'; else None."""
+    if not s or not isinstance(s, str):
+        return None
+    s = s.strip()
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date().isoformat()
+        except Exception:
+            continue
+    return None
+
+
+def load_stock(sku):
+    """
+    Đọc 1 SKU từ Jodoo (Sellerboard Inventory qua email). Map sang lớp app:
+      fba, reserved, transfer, awd, other, onorder, velocity_sb, reorder_qty, reorder_date, as_of.
+    {} nếu không có.
+    ⚠️ reserved = full reserved (gồm hàng khách đã đặt). other ≈ sent_to_awd (Jodoo không tách inbound/prep).
+    """
+    base = (_cfg("jodoo", "base_url") or "https://api.jodoo.com/api").rstrip("/")
+    key = _cfg("jodoo", "api_key") or ""
+    app = _cfg("jodoo", "app_id"); entry = _cfg("jodoo", "entry_id")
+    body = {"app_id": app, "entry_id": entry, "limit": 1,
+            "filter": {"rel": "and", "cond": [
+                {"field": "sku", "type": "text", "method": "eq", "value": [sku]}]}}
+    r = requests.post(f"{base}/v5/app/entry/data/list",
+                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                      json=body, timeout=30)
+    r.raise_for_status()
+    rows = r.json().get("data", []) or []
+    if not rows:
+        return {}
+    d = rows[0]
+    def n(k):
+        try:
+            return int(float(d.get(k) or 0))
+        except Exception:
+            return 0
+    reorder_qty = d.get("recommended_quantity_for__reordering")
+    if reorder_qty in (None, "", 0, "0"):
+        reorder_qty = d.get("recommended_shipin_quantity_by_amazon")
+    try:
+        reorder_qty = int(float(reorder_qty)) if reorder_qty not in (None, "") else 0
+    except Exception:
+        reorder_qty = 0
+    try:
+        vel = float(d.get("estimated_sales_velocity") or 0)
+    except Exception:
+        vel = 0.0
+    return {
+        "fba": n("fbafbm_stock"),
+        "reserved": n("reserved"),      # ⚠️ full reserved
+        "transfer": n("sent_to_fba"),
+        "awd": n("awd_stock"),
+        "other": n("sent_to_awd"),      # ⚠️ xấp xỉ
+        "onorder": n("ordered"),
+        "velocity_sb": vel,
+        "reorder_qty": reorder_qty,
+        "reorder_date": _jodoo_date(d.get("recommended_shipin_date_by_amazon")),
+        "as_of": (d.get("updateTime") or "")[:10],
+    }

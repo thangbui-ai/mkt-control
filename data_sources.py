@@ -131,9 +131,12 @@ def load_stock(sku):
     base = (_cfg("jodoo", "base_url") or "https://api.jodoo.com/api").rstrip("/")
     key = _cfg("jodoo", "api_key") or ""
     app = _cfg("jodoo", "app_id"); entry = _cfg("jodoo", "entry_id")
+    # Lọc cả marketplace = Amazon.com: SKU bán nhiều market (US/CA/MX) có nhiều dòng Jodoo;
+    # chỉ lấy dòng US (app US-focused), tránh vớ nhầm dòng CA/MX tồn = 0.
     body = {"app_id": app, "entry_id": entry, "limit": 1,
             "filter": {"rel": "and", "cond": [
-                {"field": "sku", "type": "text", "method": "eq", "value": [sku]}]}}
+                {"field": "sku", "type": "text", "method": "eq", "value": [sku]},
+                {"field": "marketplace", "type": "text", "method": "eq", "value": ["Amazon.com"]}]}}
     r = requests.post(f"{base}/v5/app/entry/data/list",
                       headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                       json=body, timeout=30)

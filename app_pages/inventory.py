@@ -122,7 +122,7 @@ with st.sidebar:
     st.divider(); st.header("Inventory Planner")
     sd = load_stock(sku) if sku else {}
     st.caption(("Sellerboard qua Jodoo, " + str(sd.get("as_of", "?")) if sd
-                else "⚠️ chưa có số tồn kho cho SKU này trong Jodoo.")
+                else "⏳ tồn kho đang cập nhật / chưa có trong Jodoo — thử lại sau.")
                + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")
     a, b = st.columns(2)
     fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
@@ -155,7 +155,7 @@ with st.sidebar:
         st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày · "
                    + (f"restock {int(sd.get('reorder_qty', 0)):,}u trước {sd.get('reorder_date')}"
                       if sd.get("reorder_qty") else "chưa cần restock"))
-    if fba+reserved == 0:
+    if sd and fba+reserved == 0:
         st.warning("Bán-được-ngay (FBA+Reserved) = 0 → cháy hàng, chờ lô đang về.")
 
     st.divider(); st.header("Forecast")
@@ -198,6 +198,10 @@ st.markdown(f"**{sku}** · `{info.get('asin','?')}` · {info.get('product_name',
             f"{info.get('brand','?')} / {info.get('product_line','?')} · {info.get('status','?')}")
 st.caption(f"Số bán: Supabase (MV refresh hằng ngày) · Tồn kho: Jodoo as-of {sd.get('as_of','?')} · "
            "data tự cập nhật, không cần bấm nút.")
+if not sd:
+    st.warning("⏳ **Chưa lấy được tồn kho từ Jodoo cho SKU này.** Jodoo nạp lại toàn bộ mỗi chiều "
+               "(~16–18h) — nếu đang trong khung giờ đó thì form đang nạp dở, **thử lại sau ít phút**. "
+               "Số bán & forecast bên dưới vẫn đúng; phần tồn kho/restock đang tạm để 0.")
 
 def tail_mean(col, src=comp):
     s = src[col].dropna().tail(4); return float(s.mean()) if len(s) else 0.0

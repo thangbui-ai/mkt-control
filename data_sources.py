@@ -59,6 +59,20 @@ def load_weekly(sku):
     return df.sort_values("wk").reset_index(drop=True)
 
 
+def load_sales_asof():
+    """Ngày data số-bán mới nhất (max date jodoo_sales) → datetime.date, hoặc None."""
+    url, _ = _sb_base()
+    r = requests.post(f"{url}/rest/v1/rpc/inv_sales_asof", headers=_sb_headers(), json={}, timeout=30)
+    r.raise_for_status()
+    v = r.json()
+    if not v:
+        return None
+    try:
+        return datetime.date.fromisoformat(str(v)[:10])
+    except Exception:
+        return None
+
+
 def load_product(sku):
     """Nhãn sản phẩm: asin / product_name / product_line / brand / status. {} nếu không có."""
     url, _ = _sb_base()

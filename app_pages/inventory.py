@@ -36,6 +36,10 @@ def load_product(sku):
 def load_stock(sku):
     return ds.load_stock(sku)
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_sales_asof():
+    return ds.load_sales_asof()
+
 FC_NOTES = {
     "Auto (YoY ↔ EWMA)":
         "**Khuyến nghị (mặc định).** Mỗi tuần dự báo: **CÓ** data năm ngoái → dùng **YoY** (bắt mùa vụ); "
@@ -217,12 +221,26 @@ def _sunday(d): return d - datetime.timedelta(days=(d.weekday()+1) % 7)
 cur_wk = pd.Timestamp(_sunday(datetime.date.today()))
 fut_dates = [cur_wk + i*pd.Timedelta(days=DAYS) for i in range(n_fut)]
 fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth)
+# Tuần HIỆN TẠI (cột cam) = run-rate theo NGÀY CÓ DATA: units đã bán ÷ số ngày có data × 7.
+# "số ngày có data" = (ngày data mới nhất − Chủ nhật đầu tuần + 1), KHÔNG phải ngày lịch (số bán trễ 1-2 ngày).
+_sales_asof = load_sales_asof()
+_curw_units = float(full.loc[full["wk"] == cur_wk, "units"].iloc[0]) if (full["wk"] == cur_wk).any() else 0.0
+_days_data = ((_sales_asof - cur_wk.date()).days + 1) if _sales_asof else 0
+runrate_units = None
+if _days_data >= 1 and _curw_units > 0:
+    _days_data = min(_days_data, DAYS)
+    runrate_units = round(_curw_units / _days_data * DAYS)
+    fc_units[0] = runrate_units
 fut_labels = [pd.Timestamp(d).strftime(LABEL) for d in fut_dates]
 
 # ── Lưới tương lai (1 bảng, sửa được) + unit/ngày
 st.markdown("### ✏️ Lưới tương lai — sửa được")
 st.info("**" + method + "** — " + FC_NOTES[method])
 if fc_note: st.warning("⚠️ " + fc_note)
+if runrate_units is not None:
+    st.caption(f"ℹ️ **Tuần hiện tại (cột cam) = run-rate**: {int(_curw_units)} u đã bán ÷ {_days_data} ngày có data "
+               f"× 7 = **{runrate_units} u** (ngày tính theo data mới nhất {_sales_asof:%d/%m}, không phải ngày lịch). "
+               f"Các tuần sau theo {method}.")
 _cur = full[full["wk"] == cur_wk]
 cur_price = float(_cur["sales"].iloc[0]/_cur["units"].iloc[0]) if (len(_cur) and _cur["units"].iloc[0] > 0) else base_p
 prices = [cur_price] + [base_p]*(n_fut-1)

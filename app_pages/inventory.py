@@ -167,6 +167,8 @@ with st.sidebar:
     growth = st.number_input("Điều chỉnh %/tuần (overlay)", -100.0, 500.0, 0.0, step=5.0)
     fut_price_in = st.number_input("Giá BQ tương lai ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
     fut_tacos = st.number_input("TACoS giả định %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
+    show_insample = st.checkbox("Hiện 'Dự báo (in-sample)'", value=True,
+                                help="Đường/dòng mà phương pháp 'dự' cho quá khứ — để so với bán thực. Tắt nếu rối.")
     st.divider(); st.header("Restock (khi nào đặt, đặt bao nhiêu)")
     st.caption("Lead time = ngày từ lúc đặt tới khi vào bán được. Target = muốn luôn đủ hàng bán bao nhiêu ngày. "
                "→ ra 'Đặt ~ Xu' và 'phải đặt trước ngày…'")
@@ -276,6 +278,10 @@ for i, d in enumerate(fut_dates):
     if i == int(arrive_wk):
         for nm, q in incoming_soon.items(): remain[nm] += q
     if onorder and d.date() <= onorder_eta < (d+pd.Timedelta(days=DAYS)).date(): remain["NCC"] += onorder
+    # TỒN ĐẦU TUẦN = sau khi cộng hàng về, TRƯỚC khi trừ bán tuần này → hiển thị (chart + lưới).
+    # NOW sẽ hiện đúng tồn hiện tại (FBA+Reserved), không phải số đã trừ bán tuần hiện tại.
+    start_layers = {nm: max(remain[nm], 0.0) for nm in order}
+    start_total = max(sum(remain.values()), 0.0)
     total_before = sum(remain.values()); sold = tot
     for nm in order:
         take = min(remain[nm], sold); remain[nm] -= take; sold -= take
@@ -283,8 +289,8 @@ for i, d in enumerate(fut_dates):
         frac = total_before/tot if tot else 0; stockout = (d+pd.Timedelta(days=DAYS*frac)).date()
     rec = dict(wk=d, units=tot, sales=tot*price, price=price, spend=spd,
                tacos=(spd/(tot*price)*100 if tot*price else np.nan), note=note,
-               total_rem=max(sum(remain.values()), 0))
-    for nm in order: rec["L_"+nm] = max(remain[nm], 0)
+               total_rem=start_total)
+    for nm in order: rec["L_"+nm] = start_layers[nm]
     proj.append(rec)
 proj_df = pd.DataFrame(proj)
 for _w, _v in zip(proj_df["wk"], proj_df["units"]):
@@ -365,7 +371,7 @@ if stock_mode.startswith("Chi tiết"):
 rows.append(("Total unit — hiện tại", gv_units, "int", "unit"))
 if unit_mode.startswith("Tách"):
     rows += [("  • PPC unit", gv_ppc, "int", "unit"), ("  • Organic unit", gv_org, "int", "unit")]
-if any(v is not None for v in bc_units):
+if show_insample and any(v is not None for v in bc_units):
     rows.append(("Dự báo (in-sample)", gv_method, "int", "unit"))
 rows.append(("Total unit — năm ngoái", gv_ly_u, "int", "unit"))
 rows += [("Total sales — hiện tại", gv_sales, "$0", "sales"),
@@ -453,23 +459,28 @@ figs = go.Figure()
 for nm in order:
     if proj_df["L_"+nm].abs().sum() > 0:
         figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=nm, mode="lines", stackgroup="one",
-            line=dict(width=0.5, color=LAYER_C[nm], shape="hv")))
+            line=dict(width=0.5, color=LAYER_C[nm], shape="hv"),
+            hovertemplate=f"{nm} (còn đầu tuần): %{{y:,.0f}}u<extra></extra>"))
 figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2",
-    mode="lines+markers", line=dict(color="#222", width=2)))
+    mode="lines+markers", line=dict(color="#222", width=2),
+    hovertemplate="Bán thực: %{y:,.0f}u<extra></extra>"))
 figs.add_trace(go.Scatter(x=[px.iloc[-1]]+list(fx), y=[hist["units"].iloc[-1]]+list(proj_df["units"]),
-    name="Bán (dự báo)", yaxis="y2", mode="lines+markers", line=dict(color="#222", width=2, dash="dash")))
+    name="Bán (dự báo)", yaxis="y2", mode="lines+markers", line=dict(color="#222", width=2, dash="dash"),
+    hovertemplate="Bán dự báo: %{y:,.0f}u<extra></extra>"))
 # Đường in-sample của method trên LỊCH SỬ (so với "Bán thực" → quá khứ lệch nhiều không)
-if any(v is not None for v in bc_units):
+if show_insample and any(v is not None for v in bc_units):
     figs.add_trace(go.Scatter(x=px, y=bc_units, name="Dự báo (in-sample)", yaxis="y2",
-        mode="lines", line=dict(color="#e67e22", width=1.5, dash="dot"), connectgaps=False))
+        mode="lines", line=dict(color="#e67e22", width=1.5, dash="dot"), connectgaps=False,
+        hovertemplate="In-sample: %{y:,.0f}u<extra></extra>"))
 tgt = target_cover*base_v
 if tgt > 0: figs.add_hline(y=tgt, line_dash="dot", line_color="#333",
                           annotation_text=f"Target {target_cover}d ≈ {tgt:.0f}u", annotation_position="top left")
 vmark(figs, cur_wk, "#c47f17", f"NOW ({cur_wk:%d/%m/%y})")
 if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
 if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
-figs.update_layout(title="Tồn kho theo lớp (sau NOW, bậc thang) + Số bán (thực→dự báo)",
+figs.update_layout(title="Tồn kho theo lớp (tồn đầu tuần, bậc thang) + Số bán (thực→dự báo)",
                    height=400, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
+                   hovermode="x unified",
                    yaxis=dict(title="Tồn còn lại (u)"),
                    yaxis2=dict(title="Bán/tuần (u)", overlaying="y", side="right", showgrid=False))
 st.plotly_chart(xfmt(figs), width="stretch")

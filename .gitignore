@@ -1,5 +1,7 @@
 # secrets — KHÔNG BAO GIỜ commit
 .streamlit/secrets.toml
+.pg_dsn
+pg_dsn.txt
 
 # python
 __pycache__/

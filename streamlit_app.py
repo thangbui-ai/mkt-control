@@ -9,6 +9,6 @@ st.set_page_config(page_title="Inventory Planner", layout="wide")
 
 pages = [
     st.Page("app_pages/inventory.py", title="Inventory Planner", icon="📦", default=True),
-    # st.Page("app_pages/tracking.py", title="Task Tracking", icon="📋"),  # fold sau
+    st.Page("app_pages/tracking.py", title="TACOS Dashboard", icon="📊"),
 ]
 st.navigation(pages).run()

@@ -1,0 +1,31 @@
+name: Refresh TACOS Dashboard data
+
+# Build tacos.duckdb (sync Supabase + Lark) rồi upload lên Supabase Storage.
+# Chạy hằng ngày + bấm tay (workflow_dispatch).
+on:
+  schedule:
+    - cron: "30 14 * * *"   # 21:30 giờ VN hằng ngày
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install --quiet duckdb pandas psycopg2-binary
+
+      - name: Build duckdb + upload Storage
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}        # Session pooler connection string
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}              # https://<ref>.supabase.co (cho upload Storage)
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
+          LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+        run: python build_tracking_db.py

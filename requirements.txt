@@ -4,3 +4,4 @@ numpy>=1.26
 plotly>=5.20
 requests>=2.31
 statsmodels>=0.14
+duckdb>=1.0

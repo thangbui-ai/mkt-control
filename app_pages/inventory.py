@@ -41,6 +41,18 @@ def load_stock(sku):
 def load_sales_asof():
     return ds.load_sales_asof()
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_reports():
+    return ds.load_reports()
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_sku_report(sku):
+    return ds.load_sku_report(sku)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_market_months(niche):
+    return ds.load_market_months(niche)
+
 # ─────────────────────────── Forecast ───────────────────────────────────────
 # forecast() + FC_NOTES tách sang forecasting.py (thuần Python, test riêng).
 def yoy_map(full, col):
@@ -102,20 +114,27 @@ with st.sidebar:
             st.markdown(f"**{_n}**  \n{_d}")
 
     # ── Market method: driver + report (gán inline per SKU) ──
+    # Các hàm load bọc @st.cache_data (fetch 1 lần/30′, không re-fetch mỗi rerun) + try/except
+    # → Supabase REST chậm/timeout thì lùi về WMA, KHÔNG sập trang.
     market_seas = None
     if method.startswith("Market"):
-        reports = ds.load_reports()
-        labels = {r["niche"]: (r.get("label") or r["niche"]) for r in reports}
-        cur_map = ds.load_sku_report(sku)
         driver_mkt = st.radio("Driver", ["SV×CR (mua)", "SV (search)"], horizontal=True,
                               help="SV×CR = cầu mua (khuyến nghị); SV = lượng tìm kiếm thô")
+        try:
+            reports = load_reports()
+            labels = {r["niche"]: (r.get("label") or r["niche"]) for r in reports}
+            cur_map = load_sku_report(sku)
+        except Exception as _e:
+            labels, cur_map = {}, {}
+            st.warning(f"⚠️ Chưa đọc được report market (Supabase chậm/timeout) → tạm dùng WMA. Lỗi: {_e}")
         with st.expander("⬆️ Nạp Purchase Intent CSV"):
             up = st.file_uploader("CSV export từ Opportunity Explorer", type="csv", key=f"mkt_up_{sku}")
             if up is not None:
                 niche_u, months_u = ds.parse_purchase_intent_csv(up.getvalue().decode("utf-8", "ignore"))
                 if niche_u and months_u:
                     if st.button(f"Nạp '{niche_u}' · {len(months_u)} tháng", key=f"mkt_save_{sku}"):
-                        ds.upsert_market_report(niche_u, months_u); st.rerun()
+                        ds.upsert_market_report(niche_u, months_u)
+                        load_reports.clear(); load_market_months.clear(); st.rerun()
                 else:
                     st.error("CSV không đúng định dạng Purchase Intent Trends.")
         opts = list(labels.keys())
@@ -127,10 +146,15 @@ with st.sidebar:
                                format_func=lambda n: labels.get(n, n))
             if sel and sel != cur_map.get("niche"):
                 try:
-                    ds.save_sku_report(sku, sel); st.caption("✓ đã gán report cho SKU")
+                    ds.save_sku_report(sku, sel); load_sku_report.clear()
+                    st.caption("✓ đã gán report cho SKU")
                 except Exception as _e:
                     st.warning(f"Chưa lưu mapping: {_e}")
-            months_m = ds.load_market_months(sel)
+            try:
+                months_m = load_market_months(sel)
+            except Exception as _e:
+                months_m = []
+                st.warning(f"⚠️ Chưa đọc được số tháng (timeout) → tạm WMA. Lỗi: {_e}")
             if months_m:
                 vals = [(m["search_volume"] * m["conv_rate"]) if driver_mkt.startswith("SV×CR")
                         else m["search_volume"] for m in months_m]

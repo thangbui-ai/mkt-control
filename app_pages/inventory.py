@@ -19,6 +19,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 import data_sources as ds
+from forecasting import forecast, FC_NOTES
 
 DAYS = 7
 LABEL = "%d/%m"
@@ -40,79 +41,10 @@ def load_stock(sku):
 def load_sales_asof():
     return ds.load_sales_asof()
 
-FC_NOTES = {
-    "Auto (YoY ↔ EWMA)":
-        "**Khuyến nghị (mặc định).** Mỗi tuần dự báo: **CÓ** data năm ngoái → dùng **YoY** (bắt mùa vụ); "
-        "**CHƯA** có (hàng mới <1 năm, hoặc tuần vượt khỏi vùng có năm ngoái) → dùng **EWMA** (mức gần đây). "
-        "Tự chuyển dần sang YoY khi SKU tích đủ data năm ngoái — không phải đổi tay.",
-    "Mùa vụ năm trước (YoY)":
-        "Lấy **units cùng tuần năm trước × tỷ lệ YoY** (= tổng units 6 tuần trọn gần ÷ cùng kỳ năm trước). "
-        "Bắt mùa vụ (Valentine…). Cần có data năm trước.",
-    "TB trượt (4 tuần)":
-        "**Trung bình units 4 tuần trọn gần nhất**, giữ phẳng cho mọi tuần tới. "
-        "Đơn giản, hợp sản phẩm ổn định; KHÔNG bắt mùa vụ/xu hướng.",
-    "Xu hướng tuyến tính":
-        "**Hồi quy tuyến tính** (đường thẳng y=a·t+b) trên ≤26 tuần gần, kéo dài ra tương lai. "
-        "Bắt đà tăng/giảm đều; KHÔNG bắt mùa vụ.",
-    "EWMA (TB mũ)":
-        "**Trung bình có trọng số mũ** (span 4) — tuần gần quan trọng hơn tuần xa. "
-        "Mượt, phản ứng nhanh mức hiện tại; giữ phẳng về sau.",
-    "Holt-Winters":
-        "**Exponential Smoothing** học đồng thời **mức + đà + mùa vụ** (seasonal_periods 52 nếu đủ ~2 năm data). "
-        "Bài bản nhất; cần nhiều lịch sử, thiếu thì tự lùi về xu hướng.",
-}
-
 # ─────────────────────────── Forecast ───────────────────────────────────────
+# forecast() + FC_NOTES tách sang forecasting.py (thuần Python, test riêng).
 def yoy_map(full, col):
     return {(r["wk"] + pd.Timedelta(days=364)).strftime("%Y-%m-%d"): r[col] for _, r in full.iterrows()}
-
-def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth):
-    y = comp["units"].astype(float).values
-    recent = float(np.mean(y[-4:])) if len(y) else 0.0
-    note = None
-    def yoy_vals():
-        o = []
-        for d in fut_dates:
-            lv = yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d"))
-            o.append(float(lv)*yoy_ratio if (lv is not None and pd.notna(lv) and yoy_ratio) else recent)
-        return o
-    ew = float(pd.Series(y).ewm(span=4).mean().iloc[-1]) if len(y) else recent
-    out = []
-    if method.startswith("Holt-Winters"):
-        ok = False
-        if len(y) >= 104:
-            try:
-                from statsmodels.tsa.holtwinters import ExponentialSmoothing
-                fc = ExponentialSmoothing(y, trend="add", seasonal="add", seasonal_periods=52,
-                                          initialization_method="estimated").fit().forecast(len(fut_dates))
-                fc = [float(v) for v in fc]
-                band = 3*float(np.max(y[-8:])) if len(y) >= 8 else 1e12
-                if min(fc) >= 0 and max(fc) <= band:
-                    out, ok = fc, True
-            except Exception:
-                pass
-        if not ok:
-            note = (f"Holt-Winters chưa đáng tin cho SKU này (cần ≥104 tuần liên tục & mùa vụ ổn; "
-                    f"hiện {len(y)} tuần) → tự động dùng Auto (YoY↔EWMA).")
-            method = "Auto (YoY ↔ EWMA)"
-    if method.startswith("Auto"):
-        for d in fut_dates:
-            lv = yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d"))
-            out.append(float(lv)*yoy_ratio if (lv is not None and pd.notna(lv) and yoy_ratio) else ew)
-    elif method.startswith("Xu hướng"):
-        n = min(len(y), 26)
-        if n >= 2:
-            a, b = np.polyfit(np.arange(n), y[-n:], 1)
-            out = [max(0, float(a*(n+i)+b)) for i in range(len(fut_dates))]
-        else: out = [recent]*len(fut_dates)
-    elif method.startswith("TB trượt"):
-        out = [recent]*len(fut_dates)
-    elif method.startswith("EWMA"):
-        out = [ew]*len(fut_dates)
-    elif method.startswith("Mùa vụ"):
-        out = yoy_vals()
-    if not out: out = [recent]*len(fut_dates)
-    return [round(v*((1+growth/100)**i), 0) for i, v in enumerate(out)], note
 
 # ─────────────────────────── UI ─────────────────────────────────────────────
 st.title("📦 Demand & Restock Planner")

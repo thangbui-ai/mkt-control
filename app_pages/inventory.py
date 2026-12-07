@@ -69,7 +69,10 @@ with st.sidebar:
     n_fut  = st.slider("Số TUẦN dự phóng", 2, 26, 12)
 
     st.divider(); st.header("Inventory Planner")
-    sd = load_stock_all().get(sku, {}) if sku else {}
+    try:
+        sd = load_stock_all().get(sku, {}) if sku else {}
+    except Exception:
+        sd = {}
     st.caption(("Sellerboard qua Jodoo, " + str(sd.get("as_of", "?")) if sd
                 else "⏳ tồn kho đang cập nhật / chưa có trong Jodoo — thử lại sau.")
                + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")
@@ -80,7 +83,10 @@ with st.sidebar:
     c, e = st.columns(2)
     transfer = c.number_input("In-transfer", 0, value=int(sd.get("transfer", 0)), step=10, key=f"tr_{sku}")
     awd      = e.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
-    _pl = ds.load_plan(sku) if sku else {}
+    try:
+        _pl = ds.load_plan(sku) if sku else {}
+    except Exception:
+        _pl = {}
     g, h = st.columns(2)
     other    = g.number_input("Khác", 0, value=int(sd.get("other", 0)), step=10, key=f"ot_{sku}",
                               help="inbound/3PL/sản xuất (Jodoo xấp xỉ = sent_to_awd)")
@@ -178,8 +184,14 @@ with st.sidebar:
 
 if not sku:
     st.info("Nhập SKU ở thanh bên để bắt đầu."); st.stop()
-full = load_weekly(sku)
-info = load_product(sku)
+try:
+    full = load_weekly(sku)
+    info = load_product(sku)
+except Exception as _e:
+    st.error("⏳ **Supabase đang chậm/timeout** (backend quá tải, không phải lỗi SKU). "
+             "Đã tự thử lại vài lần. **Chờ vài giây rồi bấm lại / đổi SKU lại** — số bán sẽ hiện khi backend hồi.")
+    st.caption(f"Chi tiết: {type(_e).__name__}: {_e}")
+    st.stop()
 if full.empty:
     st.error(f"Không có dữ liệu số bán cho SKU `{sku}`."); st.stop()
 full["wk"] = pd.to_datetime(full["wk"]); full = full.sort_values("wk").reset_index(drop=True)
@@ -221,7 +233,10 @@ fut_dates = [cur_wk + i*pd.Timedelta(days=DAYS) for i in range(n_fut)]
 # Tuần HIỆN TẠI (cột cam) = run-rate theo NGÀY CÓ DATA: units đã bán ÷ số ngày có data × 7.
 # "số ngày có data" = (ngày data mới nhất − Chủ nhật đầu tuần + 1), KHÔNG phải ngày lịch (số bán trễ 1-2 ngày).
 # Tính TRƯỚC forecast rồi truyền cur_seed → WMA cuốn chiếu dùng đúng giá trị tuần hiện tại cho các tuần sau.
-_sales_asof = load_sales_asof()
+try:
+    _sales_asof = load_sales_asof()
+except Exception:
+    _sales_asof = None
 _curw_units = float(full.loc[full["wk"] == cur_wk, "units"].iloc[0]) if (full["wk"] == cur_wk).any() else 0.0
 _days_data = ((_sales_asof - cur_wk.date()).days + 1) if _sales_asof else 0
 runrate_units = None

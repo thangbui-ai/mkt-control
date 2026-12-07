@@ -18,6 +18,27 @@ import pandas as pd
 import requests
 
 
+# ─────────────────────────── HTTP session có retry ─────────────────────────
+# Supabase project nặng → REST/RPC thỉnh thoảng chậm/timeout (blip pooler).
+# Session retry (connect/read/5xx) để ĐỠ crash do blip tạm; outage dài thì tầng app bắt lỗi báo nhẹ.
+def _mk_session():
+    s = requests.Session()
+    try:
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+        retry = Retry(total=3, connect=3, read=3, backoff_factor=0.6,
+                      status_forcelist=[500, 502, 503, 504],
+                      allowed_methods=frozenset(["GET", "POST"]))
+        ad = HTTPAdapter(max_retries=retry)
+        s.mount("https://", ad); s.mount("http://", ad)
+    except Exception:
+        pass
+    return s
+
+
+_SESSION = _mk_session()
+
+
 # ─────────────────────────── config ────────────────────────────────────────
 def _cfg(section, key, default=None):
     try:
@@ -47,7 +68,7 @@ WEEKLY_COLS = ["units", "ppc_units", "org_units", "sales", "spend"]
 def load_weekly(sku):
     """Trả DataFrame cột: wk(datetime), units, ppc_units, org_units, sales, spend. Rỗng nếu không có."""
     url, _ = _sb_base()
-    r = requests.post(f"{url}/rest/v1/rpc/inv_weekly_sku",
+    r = _SESSION.post(f"{url}/rest/v1/rpc/inv_weekly_sku",
                       headers=_sb_headers(), json={"p_sku": sku}, timeout=60)
     r.raise_for_status()
     df = pd.DataFrame(r.json() or [])
@@ -62,7 +83,7 @@ def load_weekly(sku):
 def load_sales_asof():
     """Ngày data số-bán mới nhất (max date jodoo_sales) → datetime.date, hoặc None."""
     url, _ = _sb_base()
-    r = requests.post(f"{url}/rest/v1/rpc/inv_sales_asof", headers=_sb_headers(), json={}, timeout=30)
+    r = _SESSION.post(f"{url}/rest/v1/rpc/inv_sales_asof", headers=_sb_headers(), json={}, timeout=30)
     r.raise_for_status()
     v = r.json()
     if not v:
@@ -76,7 +97,7 @@ def load_sales_asof():
 def load_product(sku):
     """Nhãn sản phẩm: asin / product_name / product_line / brand / status. {} nếu không có."""
     url, _ = _sb_base()
-    r = requests.get(f"{url}/rest/v1/multi_channel_products",
+    r = _SESSION.get(f"{url}/rest/v1/multi_channel_products",
                      headers=_sb_headers(),
                      params={"sku": f"eq.{sku}",
                              "select": "asin,product_name,product_line,brand,summarized_product_status",
@@ -96,7 +117,7 @@ def load_product(sku):
 def load_plan(sku):
     """{onorder:int, onorder_eta:'YYYY-MM-DD'} hoặc {}."""
     url, _ = _sb_base()
-    r = requests.get(f"{url}/rest/v1/inventory_planning",
+    r = _SESSION.get(f"{url}/rest/v1/inventory_planning",
                      headers=_sb_headers(),
                      params={"sku": f"eq.{sku}", "select": "onorder,onorder_eta", "limit": 1},
                      timeout=30)
@@ -115,7 +136,7 @@ def save_plan(sku, onorder, eta):
              "onorder_eta": eta.isoformat() if eta else None,
              "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
-    r = requests.post(f"{url}/rest/v1/inventory_planning",
+    r = _SESSION.post(f"{url}/rest/v1/inventory_planning",
                       headers=h, params={"on_conflict": "sku"}, json=body, timeout=30)
     r.raise_for_status()
     return True
@@ -125,7 +146,7 @@ def save_plan(sku, onorder, eta):
 def load_reports(source="amazon_oe"):
     """List report đã nạp: [{niche, label}]. Rỗng nếu chưa có."""
     url, _ = _sb_base()
-    r = requests.get(f"{url}/rest/v1/market_report", headers=_sb_headers(),
+    r = _SESSION.get(f"{url}/rest/v1/market_report", headers=_sb_headers(),
                      params={"source": f"eq.{source}", "select": "niche,label",
                              "order": "niche"}, timeout=30)
     r.raise_for_status()
@@ -135,7 +156,7 @@ def load_reports(source="amazon_oe"):
 def load_sku_report(sku):
     """{niche, source} đã gán cho SKU, hoặc {}."""
     url, _ = _sb_base()
-    r = requests.get(f"{url}/rest/v1/sku_report", headers=_sb_headers(),
+    r = _SESSION.get(f"{url}/rest/v1/sku_report", headers=_sb_headers(),
                      params={"sku": f"eq.{sku}", "select": "niche,source", "limit": 1}, timeout=30)
     r.raise_for_status()
     rows = r.json() or []
@@ -148,7 +169,7 @@ def save_sku_report(sku, niche, source="amazon_oe"):
     body = [{"sku": sku, "source": source, "niche": niche,
              "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
-    r = requests.post(f"{url}/rest/v1/sku_report", headers=h,
+    r = _SESSION.post(f"{url}/rest/v1/sku_report", headers=h,
                       params={"on_conflict": "sku"}, json=body, timeout=30)
     r.raise_for_status()
     return True
@@ -157,7 +178,7 @@ def save_sku_report(sku, niche, source="amazon_oe"):
 def load_market_months(niche, source="amazon_oe"):
     """Số theo tháng của report: [{month, search_volume, conv_rate, units_per_prod, avg_price, product_count}]."""
     url, _ = _sb_base()
-    r = requests.get(f"{url}/rest/v1/market_demand", headers=_sb_headers(),
+    r = _SESSION.get(f"{url}/rest/v1/market_demand", headers=_sb_headers(),
                      params={"source": f"eq.{source}", "niche": f"eq.{niche}",
                              "select": "month,search_volume,conv_rate,units_per_prod,avg_price,product_count",
                              "order": "month"}, timeout=30)
@@ -196,12 +217,12 @@ def upsert_market_report(niche, months, source="amazon_oe"):
     """Upsert 1 report (header + các tháng). months = list dict từ parse_purchase_intent_csv."""
     url, _ = _sb_base()
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
-    requests.post(f"{url}/rest/v1/market_report", headers=h,
+    _SESSION.post(f"{url}/rest/v1/market_report", headers=h,
                   params={"on_conflict": "source,niche"},
                   json=[{"source": source, "niche": niche, "label": f"{niche} (Amazon OE)"}],
                   timeout=30).raise_for_status()
     body = [{"source": source, "niche": niche, **m} for m in months]
-    requests.post(f"{url}/rest/v1/market_demand", headers=h,
+    _SESSION.post(f"{url}/rest/v1/market_demand", headers=h,
                   params={"on_conflict": "source,niche,month"}, json=body,
                   timeout=60).raise_for_status()
     return len(body)
@@ -272,7 +293,7 @@ def load_stock_all():
                     {"field": "marketplace", "type": "text", "method": "eq", "value": ["Amazon.com"]}]}}
         if data_id:
             body["data_id"] = data_id   # phân trang theo cursor _id (Jodoo v5)
-        r = requests.post(f"{base}/v5/app/entry/data/list", headers=headers, json=body, timeout=60)
+        r = _SESSION.post(f"{base}/v5/app/entry/data/list", headers=headers, json=body, timeout=60)
         r.raise_for_status()
         rows = r.json().get("data", []) or []
         if not rows:

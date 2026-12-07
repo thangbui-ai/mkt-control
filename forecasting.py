@@ -117,6 +117,69 @@ def _interp_factor(seas, d):
     return f0 + (f1 - f0) * max(0.0, min(1.0, frac))
 
 
+def backcast(method, comp, hist_dates, yoy_u, yoy_ratio,
+             market_seas=None, anchor_units=None, anchor_date=None):
+    """In-sample: units mà PHƯƠNG PHÁP 'dự' cho từng tuần LỊCH SỬ (để so với thực,
+    xem quá khứ lệch nhiều không). Trả list aligned hist_dates (None nếu không tính được).
+    Mốc (cho Market/YoY) = anchor_units tại anchor_date (vd tuần trọn gần nhất)."""
+    a = [float(v) for v in comp["units"].values]
+    wks = [pd.Timestamp(w) for w in comp["wk"]]
+    pos = {w.strftime("%Y-%m-%d"): i for i, w in enumerate(wks)}
+    n = len(a)
+
+    damped_fit = None
+    lin_ab = None
+    lin_n = 0
+    if method.startswith("Damped") and n >= 6:
+        try:
+            from statsmodels.tsa.holtwinters import Holt
+            fit = Holt(np.asarray(a, dtype=float), damped_trend=True,
+                       initialization_method="estimated").fit(damping_trend=0.85)
+            damped_fit = [float(v) for v in fit.fittedvalues]
+        except Exception:
+            damped_fit = None
+    if method.startswith("Xu hướng"):
+        lin_n = min(n, 26)
+        if lin_n >= 2:
+            lin_ab = np.polyfit(np.arange(lin_n), a[-lin_n:], 1)
+
+    def wma_at(i):
+        if i is None or i < 1:
+            return None
+        return _wma_of(a[max(0, i - 3):i])
+
+    out = []
+    for d in hist_dates:
+        ds_ = pd.Timestamp(d).strftime("%Y-%m-%d")
+        i = pos.get(ds_)
+        v = None
+        if method.startswith("Market"):
+            if market_seas and anchor_units and anchor_date is not None:
+                cf = _interp_factor(market_seas, anchor_date) or 1.0
+                v = max(0.0, float(anchor_units) * _interp_factor(market_seas, d) / cf)
+        elif method.startswith("Mùa vụ"):
+            lv = yoy_u.get(ds_)
+            v = float(lv) * yoy_ratio if (lv is not None and pd.notna(lv) and yoy_ratio) else None
+        elif method.startswith("Auto"):
+            lv = yoy_u.get(ds_)
+            if lv is not None and pd.notna(lv) and yoy_ratio:
+                v = float(lv) * yoy_ratio
+            else:
+                v = wma_at(i)
+        elif method.startswith("WMA"):
+            v = wma_at(i)
+        elif method.startswith("Damped"):
+            if damped_fit is not None and i is not None and i < len(damped_fit):
+                v = max(0.0, damped_fit[i])
+        elif method.startswith("Xu hướng"):
+            if lin_ab is not None and i is not None:
+                x = i - (n - lin_n)
+                if x >= 0:
+                    v = max(0.0, float(lin_ab[0] * x + lin_ab[1]))
+        out.append(round(v) if v is not None else None)
+    return out
+
+
 def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None, market_seas=None):
     """Trả (list units theo từng fut_date, note|None). cur_seed = giá trị tuần hiện tại (run-rate) nếu có."""
     y = comp["units"].astype(float).values

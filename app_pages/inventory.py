@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 import data_sources as ds
-from forecasting import forecast, FC_NOTES, seasonal_factors
+from forecasting import forecast, FC_NOTES, seasonal_factors, backcast
 
 DAYS = 7
 LABEL = "%d/%m"
@@ -229,6 +229,17 @@ fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth,
                              cur_seed=runrate_units, market_seas=market_seas)
 fut_labels = [pd.Timestamp(d).strftime(LABEL) for d in fut_dates]
 
+# Backcast in-sample: units mà method này "dự" cho các tuần LỊCH SỬ (mốc = tuần trọn gần nhất)
+# → đặt cạnh "Bán thực" để xem quá khứ lệch nhiều không (forecast KHÔNG đổi).
+anchor_units = float(comp["units"].iloc[-1]) if len(comp) else 0.0
+anchor_date = comp["wk"].iloc[-1] if len(comp) else cur_wk
+bc_units = backcast(method, comp, list(hist["wk"]), yoy_u, yoy_ratio,
+                    market_seas=market_seas, anchor_units=anchor_units, anchor_date=anchor_date)
+method_implied = {}
+for _w, _v in zip(hist["wk"], bc_units):
+    if _v is not None:
+        method_implied[pd.Timestamp(_w).strftime("%Y-%m-%d")] = _v
+
 # ── Lưới tương lai (1 bảng, sửa được) + unit/ngày
 st.markdown("### ✏️ Lưới tương lai — sửa được")
 st.info("**" + method + "** — " + FC_NOTES[method])
@@ -275,6 +286,8 @@ for i, d in enumerate(fut_dates):
     for nm in order: rec["L_"+nm] = max(remain[nm], 0)
     proj.append(rec)
 proj_df = pd.DataFrame(proj)
+for _w, _v in zip(proj_df["wk"], proj_df["units"]):
+    method_implied[pd.Timestamp(_w).strftime("%Y-%m-%d")] = float(_v)
 
 sellable_now = fba + reserved
 base_v = tail_mean("units")/DAYS
@@ -337,6 +350,7 @@ def gv_layer(nm):
     return lambda rec, where, wk: (fval(rec.get("L_"+nm), "int") if where == "fut" else None)
 def gv_ppc(rec, where, wk): return fval(rec.get("ppc_units"), "int") if where == "past" else None
 def gv_org(rec, where, wk): return fval(rec.get("org_units"), "int") if where == "past" else None
+def gv_method(rec, where, wk): return fval(method_implied.get(wk), "int")
 
 rows = [("Tổng tồn còn lại", gv_rem, "int", "stock")]
 active = [nm for nm, q in [("FBA", fba), ("Reserved", reserved), ("In-transfer", transfer),
@@ -350,6 +364,8 @@ if stock_mode.startswith("Chi tiết"):
 rows.append(("Total unit — hiện tại", gv_units, "int", "unit"))
 if unit_mode.startswith("Tách"):
     rows += [("  • PPC unit", gv_ppc, "int", "unit"), ("  • Organic unit", gv_org, "int", "unit")]
+if any(v is not None for v in bc_units):
+    rows.append(("Dự báo (in-sample)", gv_method, "int", "unit"))
 rows.append(("Total unit — năm ngoái", gv_ly_u, "int", "unit"))
 rows += [("Total sales — hiện tại", gv_sales, "$0", "sales"),
          ("Total sales — năm ngoái", gv_ly_sales, "$0", "sales"),
@@ -441,10 +457,14 @@ figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2
     mode="lines+markers", line=dict(color="#222", width=2)))
 figs.add_trace(go.Scatter(x=[px.iloc[-1]]+list(fx), y=[hist["units"].iloc[-1]]+list(proj_df["units"]),
     name="Bán (dự báo)", yaxis="y2", mode="lines+markers", line=dict(color="#222", width=2, dash="dash")))
+# Đường in-sample của method trên LỊCH SỬ (so với "Bán thực" → quá khứ lệch nhiều không)
+if any(v is not None for v in bc_units):
+    figs.add_trace(go.Scatter(x=px, y=bc_units, name="Dự báo (in-sample)", yaxis="y2",
+        mode="lines", line=dict(color="#e67e22", width=1.5, dash="dot"), connectgaps=False))
 tgt = target_cover*base_v
 if tgt > 0: figs.add_hline(y=tgt, line_dash="dot", line_color="#333",
                           annotation_text=f"Target {target_cover}d ≈ {tgt:.0f}u", annotation_position="top left")
-vmark(figs, cur_wk, "#c47f17", "NOW")
+vmark(figs, cur_wk, "#c47f17", f"NOW ({cur_wk:%d/%m/%y})")
 if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
 if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
 figs.update_layout(title="Tồn kho theo lớp (sau NOW, bậc thang) + Số bán (thực→dự báo)",

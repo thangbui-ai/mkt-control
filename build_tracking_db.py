@@ -334,12 +334,107 @@ def upload_to_storage():
     r = urllib.request.urlopen(req, timeout=300)
     print(f"  upload Storage: HTTP {r.status} -> {bucket}/{obj} ({len(data)/1e6:.1f} MB)")
 
+def download_from_storage():
+    url = (os.environ.get("SUPABASE_URL") or f"https://{REF}.supabase.co").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_KEY")
+    if not key: raise SystemExit("Thieu SUPABASE_SERVICE_KEY env (de tai duckdb cu)")
+    bucket = os.environ.get("TRACKING_DB_BUCKET", "tracking-data")
+    obj = os.environ.get("TRACKING_DB_OBJECT", "tacos.duckdb")
+    req = urllib.request.Request(f"{url}/storage/v1/object/{bucket}/{obj}",
+        headers={"Authorization": f"Bearer {key}", "apikey": key})
+    data = urllib.request.urlopen(req, timeout=300).read()
+    os.makedirs(DATA, exist_ok=True)
+    with open(DB, "wb") as fh: fh.write(data)
+    print(f"  tai Storage: {len(data)/1e6:.1f} MB -> duckdb cu")
+
+# ---------------- INCREMENTAL (daily): tai file cu + refresh N ngay gan nhat ----------------
+def build_incremental(days=30):
+    import duckdb, pandas as pd
+    end = datetime.date.today(); cutoff = end - datetime.timedelta(days=days)
+    print(f"INCREMENTAL: tai duckdb cu + refresh {days} ngay ({cutoff} -> {end})")
+    download_from_storage()
+    jrows = pull_jodoo_range(cutoff.isoformat(), (end + datetime.timedelta(days=1)).isoformat())
+    print(f"  jodoo delta: {len(jrows)} dong")
+    mcp = pull_mcp(); print(f"  mcp: {len(mcp)}")
+    sch = pull_status_changes(); print(f"  change-points: {len(sch)}")
+    try: lark = pull_lark_products()
+    except Exception as e: print("  !! lark loi:", e); lark = []
+    try: sqp = pull_sqp()
+    except Exception as e: print("  !! sqp loi:", e); sqp = []
+    try: rnk = pull_rank()
+    except Exception as e: print("  !! rank loi:", e); rnk = []
+
+    jdf = pd.DataFrame(jrows)
+    mdf = pd.DataFrame(mcp)
+    sdf = pd.DataFrame(sch)
+    ldf = pd.DataFrame(lark) if lark else pd.DataFrame(columns=LARK_FIELDS)
+    qdf = pd.DataFrame(sqp) if sqp else pd.DataFrame(columns=["asin", "kw", "week_start_date", "is_pct", "cs_pct", "ps_pct", "a_impr", "a_clk", "a_pur", "sv"])
+    rdf = pd.DataFrame(rnk) if rnk else pd.DataFrame(columns=["asin", "kw", "wk", "rnk"])
+    mkdf = pd.DataFrame([(a, k) for a, ks in load_mk().items() for k in ks], columns=["asin", "kw"])
+
+    con = duckdb.connect(DB)  # read-write tren file vua tai ve
+    con.register("jdf", jdf); con.register("mdf", mdf); con.register("sdf", sdf)
+    con.register("ldf", ldf); con.register("qdf", qdf); con.register("rdf", rdf); con.register("mkdf", mkdf)
+    # bang nho: dung lai toan bo (re)
+    con.execute("DROP TABLE IF EXISTS sqp")
+    con.execute("CREATE TABLE sqp AS SELECT asin, kw, CAST(week_start_date AS DATE) wk, "
+                "TRY_CAST(is_pct AS DOUBLE) is_pct, TRY_CAST(cs_pct AS DOUBLE) cs_pct, "
+                "TRY_CAST(ps_pct AS DOUBLE) ps_pct, TRY_CAST(a_impr AS BIGINT) a_impr, "
+                "TRY_CAST(a_clk AS BIGINT) a_clk, TRY_CAST(a_pur AS BIGINT) a_pur, TRY_CAST(sv AS DOUBLE) sv FROM qdf")
+    con.execute("DROP TABLE IF EXISTS rankw")
+    con.execute("CREATE TABLE rankw AS SELECT asin, kw, CAST(wk AS DATE) wk, TRY_CAST(rnk AS DOUBLE) rnk FROM rdf")
+    con.execute("DROP TABLE IF EXISTS main_keywords")
+    con.execute("CREATE TABLE main_keywords AS SELECT asin, kw FROM mkdf")
+    con.execute("DROP TABLE IF EXISTS lark")
+    con.execute("""CREATE TABLE lark AS SELECT
+        \"ASIN\" AS asin, \"Product Name\" AS name, \"Product Score\" AS score,
+        \"Product Status\" AS status, TRY_CAST(\"Estimated Sales Velocity\" AS DOUBLE) AS velocity,
+        TRY_CAST(\"Days of stock left\" AS DOUBLE) AS days_left, TRY_CAST(\"Available\" AS DOUBLE) AS available,
+        TRY_CAST(\"On Order\" AS DOUBLE) AS on_order, TRY_CAST(\"CTR\" AS DOUBLE) AS ctr,
+        TRY_CAST(\"CVR\" AS DOUBLE) AS cvr, TRY_CAST(\"% Ads Order\" AS DOUBLE) AS pct_ads_order
+        FROM ldf WHERE \"ASIN\" IS NOT NULL""")
+    con.execute("DROP TABLE IF EXISTS mcp")
+    con.execute("""CREATE TABLE mcp AS
+        SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY sku ORDER BY sku) rn FROM mdf) WHERE rn=1""")
+    con.execute("DROP TABLE IF EXISTS statushist")
+    con.execute("CREATE TABLE statushist AS SELECT sku, channel, CAST(captured_at AS DATE) captured_at, status "
+                "FROM sdf ORDER BY sku, channel, captured_at")
+    # f: xoa N ngay cuoi roi chen lai (lich su cu giu nguyen)
+    con.execute(f"DELETE FROM f WHERE date >= DATE '{cutoff.isoformat()}'")
+    con.execute("""INSERT INTO f BY NAME
+        WITH base AS (
+          SELECT CAST(j.date AS DATE) AS date, j.asin, j.sku,
+            CAST(j.sales_organic AS DOUBLE)+CAST(j.sales_ppc AS DOUBLE) AS sales,
+            CAST(j.ads_spend AS DOUBLE)*-1 AS spend,
+            CAST(j.units_organic AS BIGINT)+CAST(j.units_ppc AS BIGINT) AS units,
+            CAST(j.sessions AS BIGINT) AS sessions, j.account_code AS account, j.marketplace,
+            CASE WHEN j.marketplace='Amazon.com' THEN 'AMZ-US'
+                 WHEN j.marketplace IN ('Non-Amazon','Unknown') THEN 'AMZ-Non'
+                 ELSE 'AMZ-'||upper(right(j.marketplace,2)) END AS sales_channel,
+            m.brand, m.product_line AS line, m.product_style_mkt AS style,
+            m.summarized_product_status AS status, m.ads_specialist AS specialist,
+            COALESCE(m.product_name, j.name) AS product_name
+          FROM jdf j LEFT JOIN mcp m ON j.sku=m.sku
+        ),
+        b2 AS (SELECT *, (sales_channel || '-' || account) AS chankey FROM base)
+        SELECT b2.* EXCLUDE (chankey), sh.status AS status_pit
+        FROM b2 ASOF LEFT JOIN statushist sh
+          ON b2.sku = sh.sku AND b2.chankey = sh.channel AND b2.date >= sh.captured_at""")
+    con.execute("DROP TABLE IF EXISTS meta")
+    con.execute("CREATE TABLE meta AS SELECT max(date) AS max_date, min(date) AS min_date, "
+                "count(*) AS n_rows, now() AS synced_at FROM f")
+    info = con.execute("SELECT * FROM meta").fetchone()
+    con.close()
+    print(f"XONG incremental  rows={info[2]}  date {info[1]} -> {info[0]}")
+
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "incremental"
+    days = int(sys.argv[2]) if len(sys.argv) > 2 else int(os.environ.get("TRK_DAYS", "30"))
     if cmd == "probe":
         probe()
-    elif cmd == "build-only":     # build, KHONG upload (test local)
+    elif cmd == "build-only":          # full, KHONG upload (test local)
         build()
-    else:                         # build + upload Storage (Action/cloud)
-        build()
-        upload_to_storage()
+    elif cmd == "full":                # full rebuild + upload (chay 1 lan dau)
+        build(); upload_to_storage()
+    else:                              # incremental (mac dinh, cho Action daily)
+        build_incremental(days); upload_to_storage()

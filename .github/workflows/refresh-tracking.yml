@@ -3,10 +3,9 @@ name: Refresh TACOS Dashboard data
 # Build tacos.duckdb (sync Supabase + Lark) rồi upload lên Supabase Storage.
 # Chạy hằng ngày + bấm tay (workflow_dispatch).
 on:
-  # Lịch tự chạy TẠM TẮT tới khi chuyển sang build incremental (tránh cày bảng + timeout).
-  # schedule:
-  #   - cron: "30 14 * * *"
-  workflow_dispatch: {}   # chỉ chạy tay
+  schedule:
+    - cron: "30 14 * * *"   # 21:30 giờ VN — incremental (chỉ ~30 ngày gần nhất, nhẹ)
+  workflow_dispatch: {}
 
 jobs:
   build:
@@ -29,4 +28,4 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
           LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
-        run: python build_tracking_db.py
+        run: python build_tracking_db.py incremental 30

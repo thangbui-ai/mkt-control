@@ -38,6 +38,12 @@ FC_NOTES = {
         "Hợp cho **hàng mới chưa có năm ngoái** trong ngách có mùa vụ. "
         "⚠️ Seasonal detrend từ ~1 chu kỳ data → chỉ ra HƯỚNG; SKU chưa gán report → lùi về WMA 3 tuần. "
         "Thêm trend tay bằng ô 'Điều chỉnh %/tuần'.",
+    "Đối thủ – SellerSprite (sales)":
+        "**Giống Market nhưng mùa vụ lấy từ SALES THẬT của 1 ASIN đối thủ** (SellerSprite, đã gán cho SKU). "
+        "Neo = run-rate hiện tại; nhân theo seasonal factor của sales đối thủ. "
+        "Sát units của mình hơn SV (vì là đơn vị bán thật của sản phẩm tương tự). "
+        "⚠️ Sales SellerSprite là ƯỚC TÍNH + làm tròn thô (100/300/1000…) → ở mức thấp nhiễu nhiều; "
+        "1 đối thủ dễ dính bất thường riêng (promo/hết hàng). SKU chưa gán → lùi WMA 3 tuần.",
 }
 
 
@@ -153,7 +159,7 @@ def backcast(method, comp, hist_dates, yoy_u, yoy_ratio,
         ds_ = pd.Timestamp(d).strftime("%Y-%m-%d")
         i = pos.get(ds_)
         v = None
-        if method.startswith("Market"):
+        if method.startswith("Market") or method.startswith("Đối thủ"):
             if market_seas and anchor_units and anchor_date is not None:
                 cf = _interp_factor(market_seas, anchor_date) or 1.0
                 v = max(0.0, float(anchor_units) * _interp_factor(market_seas, d) / cf)
@@ -220,9 +226,9 @@ def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None, m
             out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
         if cur_seed is not None and out:
             out[0] = float(cur_seed)
-    elif method.startswith("Market"):
+    elif method.startswith("Market") or method.startswith("Đối thủ"):
         if not market_seas:
-            note = "SKU chưa gán report market (hoặc report rỗng) → tạm dùng WMA 3 tuần cuốn chiếu."
+            note = "SKU chưa gán report (hoặc report rỗng) → tạm dùng WMA 3 tuần cuốn chiếu."
             out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
         else:
             anchor = float(cur_seed) if cur_seed else _wma_of([float(x) for x in y])

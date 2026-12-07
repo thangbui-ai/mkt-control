@@ -153,34 +153,36 @@ def load_reports(source="amazon_oe"):
     return r.json() or []
 
 
-def load_sku_report(sku):
-    """{niche, source} đã gán cho SKU, hoặc {}."""
+def load_sku_report(sku, source="amazon_oe"):
+    """{niche, source} đã gán cho SKU Ở NGUỒN này, hoặc {}. (1 SKU map nhiều nguồn — key (sku,source))."""
     url, _ = _sb_base()
     r = _SESSION.get(f"{url}/rest/v1/sku_report", headers=_sb_headers(),
-                     params={"sku": f"eq.{sku}", "select": "niche,source", "limit": 1}, timeout=30)
+                     params={"sku": f"eq.{sku}", "source": f"eq.{source}",
+                             "select": "niche,source", "limit": 1}, timeout=30)
     r.raise_for_status()
     rows = r.json() or []
     return rows[0] if rows else {}
 
 
 def save_sku_report(sku, niche, source="amazon_oe"):
-    """Upsert mapping SKU → report."""
+    """Upsert mapping SKU → report (theo nguồn). Key (sku, source)."""
     url, _ = _sb_base()
     body = [{"sku": sku, "source": source, "niche": niche,
              "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
     r = _SESSION.post(f"{url}/rest/v1/sku_report", headers=h,
-                      params={"on_conflict": "sku"}, json=body, timeout=30)
+                      params={"on_conflict": "sku,source"}, json=body, timeout=30)
     r.raise_for_status()
     return True
 
 
 def load_market_months(niche, source="amazon_oe"):
-    """Số theo tháng của report: [{month, search_volume, conv_rate, units_per_prod, avg_price, product_count}]."""
+    """Số theo tháng của report (cả cột OE lẫn sales đối thủ — tuỳ nguồn cột nào có)."""
     url, _ = _sb_base()
     r = _SESSION.get(f"{url}/rest/v1/market_demand", headers=_sb_headers(),
                      params={"source": f"eq.{source}", "niche": f"eq.{niche}",
-                             "select": "month,search_volume,conv_rate,units_per_prod,avg_price,product_count",
+                             "select": "month,search_volume,conv_rate,units_per_prod,"
+                                       "avg_price,product_count,sales_units,revenue",
                              "order": "month"}, timeout=30)
     r.raise_for_status()
     return r.json() or []

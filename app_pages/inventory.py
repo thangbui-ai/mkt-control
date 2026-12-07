@@ -43,16 +43,16 @@ def load_sales_asof():
     return ds.load_sales_asof()
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_reports():
-    return ds.load_reports()
+def load_reports(source):
+    return ds.load_reports(source)
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_sku_report(sku):
-    return ds.load_sku_report(sku)
+def load_sku_report(sku, source):
+    return ds.load_sku_report(sku, source)
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_market_months(niche):
-    return ds.load_market_months(niche)
+def load_market_months(niche, source):
+    return ds.load_market_months(niche, source)
 
 # ─────────────────────────── Forecast ───────────────────────────────────────
 # forecast() + FC_NOTES tách sang forecasting.py (thuần Python, test riêng).
@@ -120,53 +120,64 @@ with st.sidebar:
         for _n, _d in FC_NOTES.items():
             st.markdown(f"**{_n}**  \n{_d}")
 
-    # ── Market method: driver + report (gán inline per SKU) ──
-    # Các hàm load bọc @st.cache_data (fetch 1 lần/30′, không re-fetch mỗi rerun) + try/except
-    # → Supabase REST chậm/timeout thì lùi về WMA, KHÔNG sập trang.
+    # ── External method (Market OE / Đối thủ SellerSprite): driver + report (gán inline per SKU/nguồn) ──
+    # load bọc @st.cache_data (fetch 1 lần/30′) + try/except → Supabase chậm/timeout thì lùi WMA, KHÔNG sập.
     market_seas = None
-    if method.startswith("Market"):
-        driver_mkt = st.radio("Driver", ["SV×CR (mua)", "SV (search)"], horizontal=True,
-                              help="SV×CR = cầu mua (khuyến nghị); SV = lượng tìm kiếm thô")
+    _ext = method.startswith("Market") or method.startswith("Đối thủ")
+    if _ext:
+        mkt_source = "sellersprite" if method.startswith("Đối thủ") else "amazon_oe"
+        driver_mkt = None
+        if mkt_source == "amazon_oe":
+            driver_mkt = st.radio("Driver", ["SV×CR (mua)", "SV (search)"], horizontal=True,
+                                  help="SV×CR = cầu mua (khuyến nghị); SV = lượng tìm kiếm thô")
+        else:
+            st.caption("Driver: **Sales (units) đối thủ** (ASIN lẻ)")
         try:
-            reports = load_reports()
+            reports = load_reports(mkt_source)
             labels = {r["niche"]: (r.get("label") or r["niche"]) for r in reports}
-            cur_map = load_sku_report(sku)
+            cur_map = load_sku_report(sku, mkt_source)
         except Exception as _e:
             labels, cur_map = {}, {}
-            st.warning(f"⚠️ Chưa đọc được report market (Supabase chậm/timeout) → tạm dùng WMA. Lỗi: {_e}")
-        with st.expander("⬆️ Nạp Purchase Intent CSV"):
-            up = st.file_uploader("CSV export từ Opportunity Explorer", type="csv", key=f"mkt_up_{sku}")
-            if up is not None:
-                niche_u, months_u = ds.parse_purchase_intent_csv(up.getvalue().decode("utf-8", "ignore"))
-                if niche_u and months_u:
-                    if st.button(f"Nạp '{niche_u}' · {len(months_u)} tháng", key=f"mkt_save_{sku}"):
-                        ds.upsert_market_report(niche_u, months_u)
-                        load_reports.clear(); load_market_months.clear(); st.rerun()
-                else:
-                    st.error("CSV không đúng định dạng Purchase Intent Trends.")
+            st.warning(f"⚠️ Chưa đọc được report (Supabase chậm/timeout) → tạm dùng WMA. Lỗi: {_e}")
+        if mkt_source == "amazon_oe":
+            with st.expander("⬆️ Nạp Purchase Intent CSV"):
+                up = st.file_uploader("CSV export từ Opportunity Explorer", type="csv", key=f"mkt_up_{sku}")
+                if up is not None:
+                    niche_u, months_u = ds.parse_purchase_intent_csv(up.getvalue().decode("utf-8", "ignore"))
+                    if niche_u and months_u:
+                        if st.button(f"Nạp '{niche_u}' · {len(months_u)} tháng", key=f"mkt_save_{sku}"):
+                            ds.upsert_market_report(niche_u, months_u)
+                            load_reports.clear(); load_market_months.clear(); st.rerun()
+                    else:
+                        st.error("CSV không đúng định dạng Purchase Intent Trends.")
+        else:
+            st.caption("ℹ️ Report đối thủ hiện nạp qua SQL. Thêm đối thủ mới → báo tôi (từ file SellerSprite).")
         opts = list(labels.keys())
         if not opts:
-            st.warning("Chưa có report nào — nạp CSV ở trên trước.")
+            st.warning(f"Chưa có report nguồn '{mkt_source}'.")
         else:
             _di = opts.index(cur_map["niche"]) if cur_map.get("niche") in opts else 0
-            sel = st.selectbox("Report market cho SKU này", opts, index=_di,
+            sel = st.selectbox("Report cho SKU này", opts, index=_di,
                                format_func=lambda n: labels.get(n, n))
             if sel and sel != cur_map.get("niche"):
                 try:
-                    ds.save_sku_report(sku, sel); load_sku_report.clear()
+                    ds.save_sku_report(sku, sel, mkt_source); load_sku_report.clear()
                     st.caption("✓ đã gán report cho SKU")
                 except Exception as _e:
                     st.warning(f"Chưa lưu mapping: {_e}")
             try:
-                months_m = load_market_months(sel)
+                months_m = load_market_months(sel, mkt_source)
             except Exception as _e:
                 months_m = []
                 st.warning(f"⚠️ Chưa đọc được số tháng (timeout) → tạm WMA. Lỗi: {_e}")
             if months_m:
-                vals = [(m["search_volume"] * m["conv_rate"]) if driver_mkt.startswith("SV×CR")
-                        else m["search_volume"] for m in months_m]
+                if mkt_source == "sellersprite":
+                    vals = [float(m.get("sales_units") or 0) for m in months_m]; drv = "Sales đối thủ"
+                else:
+                    vals = [(m["search_volume"] * m["conv_rate"]) if driver_mkt.startswith("SV×CR")
+                            else m["search_volume"] for m in months_m]; drv = driver_mkt
                 market_seas = seasonal_factors([m["month"] for m in months_m], vals)
-                st.caption(f"Dùng **{labels.get(sel, sel)}** · {driver_mkt} · {len(months_m)} tháng")
+                st.caption(f"Dùng **{labels.get(sel, sel)}** · {drv} · {len(months_m)} tháng")
             else:
                 st.warning("Report rỗng.")
 

@@ -504,12 +504,24 @@ if tgt > 0: figs.add_hline(y=tgt, line_dash="dot", line_color="#333",
 vmark(figs, cur_wk, "#c47f17", f"NOW ({cur_wk:%d/%m/%y})")
 if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
 if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
+# Thang trục: tồn ≤ 3× bán/tuần → KHÓA 2 trục cùng thang (so cột tồn vs line bán đúng tỉ lệ thật);
+# tồn > 3× bán → để 2 trục riêng tự co (tránh đường bán bị dí sát đáy khi tồn quá lớn).
+_sales_max = max(float(hist["units"].max() if len(hist) else 0),
+                 float(proj_df["units"].max() if len(proj_df) else 0), 1.0)
+_stock_max = float(proj_df["total_rem"].max() if len(proj_df) else 0)
+_yax = dict(title="Tồn còn lại (u)")
+_yax2 = dict(title="Bán/tuần (u)", overlaying="y", side="right", showgrid=False)
+if _stock_max <= 3*_sales_max:
+    _cmax = max(_stock_max, _sales_max, tgt) * 1.08
+    _yax["range"] = [0, _cmax]; _yax2["range"] = [0, _cmax]
+    _axnote = "2 trục CÙNG thang (tồn ≈ bán → so trực tiếp)"
+else:
+    _axnote = "2 trục RIÊNG thang (tồn ≫ bán)"
 figs.update_layout(title="Tồn kho theo lớp (tồn đầu tuần, bậc thang) + Số bán (thực→dự báo)",
                    height=400, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
-                   hovermode="x unified",
-                   yaxis=dict(title="Tồn còn lại (u)"),
-                   yaxis2=dict(title="Bán/tuần (u)", overlaying="y", side="right", showgrid=False))
+                   hovermode="x unified", yaxis=_yax, yaxis2=_yax2)
 st.plotly_chart(xfmt(figs), width="stretch")
+st.caption(f"ℹ️ {_axnote}. Tồn (cột, trục trái) vs Bán/tuần (line, trục phải).")
 
 cc = st.columns(3)
 with cc[0]:

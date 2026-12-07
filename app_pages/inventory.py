@@ -152,9 +152,9 @@ yoy_ratio = (r_now/r_ly) if r_ly else None
 def _sunday(d): return d - datetime.timedelta(days=(d.weekday()+1) % 7)
 cur_wk = pd.Timestamp(_sunday(datetime.date.today()))
 fut_dates = [cur_wk + i*pd.Timedelta(days=DAYS) for i in range(n_fut)]
-fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth)
 # Tuần HIỆN TẠI (cột cam) = run-rate theo NGÀY CÓ DATA: units đã bán ÷ số ngày có data × 7.
 # "số ngày có data" = (ngày data mới nhất − Chủ nhật đầu tuần + 1), KHÔNG phải ngày lịch (số bán trễ 1-2 ngày).
+# Tính TRƯỚC forecast rồi truyền cur_seed → WMA cuốn chiếu dùng đúng giá trị tuần hiện tại cho các tuần sau.
 _sales_asof = load_sales_asof()
 _curw_units = float(full.loc[full["wk"] == cur_wk, "units"].iloc[0]) if (full["wk"] == cur_wk).any() else 0.0
 _days_data = ((_sales_asof - cur_wk.date()).days + 1) if _sales_asof else 0
@@ -162,7 +162,7 @@ runrate_units = None
 if _days_data >= 1 and _curw_units > 0:
     _days_data = min(_days_data, DAYS)
     runrate_units = round(_curw_units / _days_data * DAYS)
-    fc_units[0] = runrate_units
+fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=runrate_units)
 fut_labels = [pd.Timestamp(d).strftime(LABEL) for d in fut_dates]
 
 # ── Lưới tương lai (1 bảng, sửa được) + unit/ngày

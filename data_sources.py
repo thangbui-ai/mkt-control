@@ -121,6 +121,92 @@ def save_plan(sku, onorder, eta):
     return True
 
 
+# ─────────────────────────── Market demand (Supabase tables) ───────────────
+def load_reports(source="amazon_oe"):
+    """List report đã nạp: [{niche, label}]. Rỗng nếu chưa có."""
+    url, _ = _sb_base()
+    r = requests.get(f"{url}/rest/v1/market_report", headers=_sb_headers(),
+                     params={"source": f"eq.{source}", "select": "niche,label",
+                             "order": "niche"}, timeout=30)
+    r.raise_for_status()
+    return r.json() or []
+
+
+def load_sku_report(sku):
+    """{niche, source} đã gán cho SKU, hoặc {}."""
+    url, _ = _sb_base()
+    r = requests.get(f"{url}/rest/v1/sku_report", headers=_sb_headers(),
+                     params={"sku": f"eq.{sku}", "select": "niche,source", "limit": 1}, timeout=30)
+    r.raise_for_status()
+    rows = r.json() or []
+    return rows[0] if rows else {}
+
+
+def save_sku_report(sku, niche, source="amazon_oe"):
+    """Upsert mapping SKU → report."""
+    url, _ = _sb_base()
+    body = [{"sku": sku, "source": source, "niche": niche,
+             "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
+    h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+    r = requests.post(f"{url}/rest/v1/sku_report", headers=h,
+                      params={"on_conflict": "sku"}, json=body, timeout=30)
+    r.raise_for_status()
+    return True
+
+
+def load_market_months(niche, source="amazon_oe"):
+    """Số theo tháng của report: [{month, search_volume, conv_rate, units_per_prod, avg_price, product_count}]."""
+    url, _ = _sb_base()
+    r = requests.get(f"{url}/rest/v1/market_demand", headers=_sb_headers(),
+                     params={"source": f"eq.{source}", "niche": f"eq.{niche}",
+                             "select": "month,search_volume,conv_rate,units_per_prod,avg_price,product_count",
+                             "order": "month"}, timeout=30)
+    r.raise_for_status()
+    return r.json() or []
+
+
+def parse_purchase_intent_csv(text):
+    """Parse CSV export 'Purchase Intent Trends' → (niche, [row dict theo tháng]).
+    Dòng 1: 'Purchase Intent','<niche>' · dòng 3: header · từ dòng 4: data tháng."""
+    import csv
+    import io
+    rows = list(csv.reader(io.StringIO(text)))
+    if len(rows) < 4 or not rows[0]:
+        return None, []
+    niche = rows[0][1].strip() if len(rows[0]) > 1 else None
+    out = []
+    for row in rows[3:]:
+        if not row or not row[0].strip():
+            continue
+        try:
+            out.append({
+                "month": row[0].strip(),
+                "search_volume": int(row[2].replace(",", "")),
+                "conv_rate": float(row[3].replace("%", "")) / 100,
+                "units_per_prod": float(row[4]),
+                "avg_price": float(row[5].replace("$", "").replace(",", "")),
+                "product_count": int(row[7].replace(",", "")),
+            })
+        except (ValueError, IndexError):
+            continue
+    return niche, out
+
+
+def upsert_market_report(niche, months, source="amazon_oe"):
+    """Upsert 1 report (header + các tháng). months = list dict từ parse_purchase_intent_csv."""
+    url, _ = _sb_base()
+    h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+    requests.post(f"{url}/rest/v1/market_report", headers=h,
+                  params={"on_conflict": "source,niche"},
+                  json=[{"source": source, "niche": niche, "label": f"{niche} (Amazon OE)"}],
+                  timeout=30).raise_for_status()
+    body = [{"source": source, "niche": niche, **m} for m in months]
+    requests.post(f"{url}/rest/v1/market_demand", headers=h,
+                  params={"on_conflict": "source,niche,month"}, json=body,
+                  timeout=60).raise_for_status()
+    return len(body)
+
+
 # ─────────────────────────── tồn kho (Jodoo) ───────────────────────────────
 def _jodoo_date(s):
     """'07.12.2026' → '2026-12-07'; else None."""

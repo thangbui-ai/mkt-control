@@ -31,6 +31,13 @@ FC_NOTES = {
     "Xu hướng tuyến tính":
         "**Hồi quy đường thẳng** trên ≤26 tuần gần, kéo dài ra. Bắt đà mạnh nhưng **KHÔNG ghìm** "
         "(tăng phóng mãi / giảm về 0). Dùng khi chắc đà còn tiếp.",
+    "Market – Amazon OE (ngoài)":
+        "**Giống YoY nhưng mùa vụ lấy từ data thị trường ngoài** (report ngách đã gán cho SKU). "
+        "Neo = run-rate tuần hiện tại; nhân theo **chỉ số mùa vụ** của ngách: "
+        "`forecast = run-rate × seasonal[tháng đích] / seasonal[tháng này]`. "
+        "Hợp cho **hàng mới chưa có năm ngoái** trong ngách có mùa vụ. "
+        "⚠️ Seasonal detrend từ ~1 chu kỳ data → chỉ ra HƯỚNG; SKU chưa gán report → lùi về WMA 3 tuần. "
+        "Thêm trend tay bằng ô 'Điều chỉnh %/tuần'.",
 }
 
 
@@ -62,7 +69,55 @@ def _roll_wma_yoy(y, fut_dates, yoy_u, yoy_ratio, use_yoy, cur_seed):
     return out
 
 
-def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None):
+def seasonal_factors(months, vals):
+    """months: list ngày (cuối tháng, 'YYYY-MM-DD' hoặc Timestamp); vals: driver tương ứng.
+    Trả dict {1..12: factor} đã detrend (ratio-to-CMA12), TB 12 factor ≈ 1.
+    <13 tháng → fallback mean-tháng/mean-tổng. Thiếu tháng nào → factor 1.0."""
+    import calendar  # noqa: F401 (dùng ở _interp_factor)
+    if not months or not vals or len(months) != len(vals):
+        return None
+    s = sorted(zip([pd.Timestamp(m) for m in months], [float(v) for v in vals]), key=lambda t: t[0])
+    ts = [t[0] for t in s]; v = [t[1] for t in s]
+    n = len(v)
+    by_month = {}
+    if n >= 13:
+        for i in range(n):
+            if i - 6 < 0 or i + 6 >= n:
+                continue
+            w = [0.5] + [1] * 11 + [0.5]
+            ma = sum(a * b for a, b in zip(v[i - 6:i + 7], w)) / 12
+            if ma > 0:
+                by_month.setdefault(ts[i].month, []).append(v[i] / ma)
+    if not by_month:  # fallback: mean tháng / mean tổng
+        overall = float(np.mean(v)) or 1.0
+        tmp = {}
+        for t, x in zip(ts, v):
+            tmp.setdefault(t.month, []).append(x)
+        by_month = {m: [float(np.mean(xs)) / overall] for m, xs in tmp.items()}
+    fac = {m: float(np.mean(r)) for m, r in by_month.items()}
+    mean_f = float(np.mean(list(fac.values()))) or 1.0
+    return {m: fac.get(m, mean_f) / mean_f for m in range(1, 13)}
+
+
+def _interp_factor(seas, d):
+    """Nội suy tuyến tính factor theo vị trí trong tháng (tâm = ngày 15) để tránh bậc thang."""
+    import calendar
+    if not seas:
+        return 1.0
+    t = pd.Timestamp(d); m = t.month; day = t.day
+    dim = calendar.monthrange(t.year, m)[1]
+    if day >= 15:
+        m0, m1 = m, (m % 12) + 1
+        frac = (day - 15) / dim
+    else:
+        m0 = ((m - 2) % 12) + 1; m1 = m
+        pdim = calendar.monthrange(t.year if m > 1 else t.year - 1, m0)[1]
+        frac = (day + (pdim - 15)) / pdim
+    f0 = seas.get(m0, 1.0); f1 = seas.get(m1, 1.0)
+    return f0 + (f1 - f0) * max(0.0, min(1.0, frac))
+
+
+def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None, market_seas=None):
     """Trả (list units theo từng fut_date, note|None). cur_seed = giá trị tuần hiện tại (run-rate) nếu có."""
     y = comp["units"].astype(float).values
     H = len(fut_dates)
@@ -102,6 +157,15 @@ def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None):
             out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
         if cur_seed is not None and out:
             out[0] = float(cur_seed)
+    elif method.startswith("Market"):
+        if not market_seas:
+            note = "SKU chưa gán report market (hoặc report rỗng) → tạm dùng WMA 3 tuần cuốn chiếu."
+            out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
+        else:
+            anchor = float(cur_seed) if cur_seed else _wma_of([float(x) for x in y])
+            cf = _interp_factor(market_seas, fut_dates[0]) or 1.0
+            out = [max(0.0, anchor * (_interp_factor(market_seas, d) / cf if cf else 1.0))
+                   for d in fut_dates]
 
     if not out:
         out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)

@@ -19,7 +19,7 @@ import pandas as pd
 import streamlit as st
 import plotly.graph_objects as go
 import data_sources as ds
-from forecasting import forecast, FC_NOTES
+from forecasting import forecast, FC_NOTES, seasonal_factors
 
 DAYS = 7
 LABEL = "%d/%m"
@@ -100,6 +100,45 @@ with st.sidebar:
         st.markdown("#### Các phương pháp dự báo")
         for _n, _d in FC_NOTES.items():
             st.markdown(f"**{_n}**  \n{_d}")
+
+    # ── Market method: driver + report (gán inline per SKU) ──
+    market_seas = None
+    if method.startswith("Market"):
+        reports = ds.load_reports()
+        labels = {r["niche"]: (r.get("label") or r["niche"]) for r in reports}
+        cur_map = ds.load_sku_report(sku)
+        driver_mkt = st.radio("Driver", ["SV×CR (mua)", "SV (search)"], horizontal=True,
+                              help="SV×CR = cầu mua (khuyến nghị); SV = lượng tìm kiếm thô")
+        with st.expander("⬆️ Nạp Purchase Intent CSV"):
+            up = st.file_uploader("CSV export từ Opportunity Explorer", type="csv", key=f"mkt_up_{sku}")
+            if up is not None:
+                niche_u, months_u = ds.parse_purchase_intent_csv(up.getvalue().decode("utf-8", "ignore"))
+                if niche_u and months_u:
+                    if st.button(f"Nạp '{niche_u}' · {len(months_u)} tháng", key=f"mkt_save_{sku}"):
+                        ds.upsert_market_report(niche_u, months_u); st.rerun()
+                else:
+                    st.error("CSV không đúng định dạng Purchase Intent Trends.")
+        opts = list(labels.keys())
+        if not opts:
+            st.warning("Chưa có report nào — nạp CSV ở trên trước.")
+        else:
+            _di = opts.index(cur_map["niche"]) if cur_map.get("niche") in opts else 0
+            sel = st.selectbox("Report market cho SKU này", opts, index=_di,
+                               format_func=lambda n: labels.get(n, n))
+            if sel and sel != cur_map.get("niche"):
+                try:
+                    ds.save_sku_report(sku, sel); st.caption("✓ đã gán report cho SKU")
+                except Exception as _e:
+                    st.warning(f"Chưa lưu mapping: {_e}")
+            months_m = ds.load_market_months(sel)
+            if months_m:
+                vals = [(m["search_volume"] * m["conv_rate"]) if driver_mkt.startswith("SV×CR")
+                        else m["search_volume"] for m in months_m]
+                market_seas = seasonal_factors([m["month"] for m in months_m], vals)
+                st.caption(f"Dùng **{labels.get(sel, sel)}** · {driver_mkt} · {len(months_m)} tháng")
+            else:
+                st.warning("Report rỗng.")
+
     growth = st.number_input("Điều chỉnh %/tuần (overlay)", -100.0, 500.0, 0.0, step=5.0)
     fut_price_in = st.number_input("Giá BQ tương lai ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
     fut_tacos = st.number_input("TACoS giả định %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
@@ -162,7 +201,8 @@ runrate_units = None
 if _days_data >= 1 and _curw_units > 0:
     _days_data = min(_days_data, DAYS)
     runrate_units = round(_curw_units / _days_data * DAYS)
-fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=runrate_units)
+fc_units, fc_note = forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth,
+                             cur_seed=runrate_units, market_seas=market_seas)
 fut_labels = [pd.Timestamp(d).strftime(LABEL) for d in fut_dates]
 
 # ── Lưới tương lai (1 bảng, sửa được) + unit/ngày

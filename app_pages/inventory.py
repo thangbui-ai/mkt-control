@@ -34,8 +34,9 @@ def load_product(sku):
     return ds.load_product(sku)
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def load_stock(sku):
-    return ds.load_stock(sku)
+def load_stock_all():
+    """Bulk cả form tồn kho 1 lần/30′ → dict {sku: tồn kho}. Mỗi SKU sau = tra RAM, 0 call Jodoo."""
+    return ds.load_stock_all()
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_sales_asof():
@@ -68,7 +69,7 @@ with st.sidebar:
     n_fut  = st.slider("Số TUẦN dự phóng", 2, 26, 12)
 
     st.divider(); st.header("Inventory Planner")
-    sd = load_stock(sku) if sku else {}
+    sd = load_stock_all().get(sku, {}) if sku else {}
     st.caption(("Sellerboard qua Jodoo, " + str(sd.get("as_of", "?")) if sd
                 else "⏳ tồn kho đang cập nhật / chưa có trong Jodoo — thử lại sau.")
                + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")

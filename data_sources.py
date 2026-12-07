@@ -221,30 +221,9 @@ def _jodoo_date(s):
     return None
 
 
-def load_stock(sku):
-    """
-    Đọc 1 SKU từ Jodoo (Sellerboard Inventory qua email). Map sang lớp app:
-      fba, reserved, transfer, awd, other, onorder, velocity_sb, reorder_qty, reorder_date, as_of.
-    {} nếu không có.
-    ⚠️ reserved = full reserved (gồm hàng khách đã đặt). other ≈ sent_to_awd (Jodoo không tách inbound/prep).
-    """
-    base = (_cfg("jodoo", "base_url") or "https://api.jodoo.com/api").rstrip("/")
-    key = _cfg("jodoo", "api_key") or ""
-    app = _cfg("jodoo", "app_id"); entry = _cfg("jodoo", "entry_id")
-    # Lọc cả marketplace = Amazon.com: SKU bán nhiều market (US/CA/MX) có nhiều dòng Jodoo;
-    # chỉ lấy dòng US (app US-focused), tránh vớ nhầm dòng CA/MX tồn = 0.
-    body = {"app_id": app, "entry_id": entry, "limit": 1,
-            "filter": {"rel": "and", "cond": [
-                {"field": "sku", "type": "text", "method": "eq", "value": [sku]},
-                {"field": "marketplace", "type": "text", "method": "eq", "value": ["Amazon.com"]}]}}
-    r = requests.post(f"{base}/v5/app/entry/data/list",
-                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                      json=body, timeout=30)
-    r.raise_for_status()
-    rows = r.json().get("data", []) or []
-    if not rows:
-        return {}
-    d = rows[0]
+def _map_stock_row(d):
+    """1 dòng Jodoo → lớp app (fba/reserved/transfer/awd/other/onorder/velocity/reorder/as_of).
+    ⚠️ reserved = full reserved (gồm hàng khách đã đặt). other ≈ sent_to_awd (Jodoo không tách inbound/prep)."""
     def n(k):
         try:
             return int(float(d.get(k) or 0))
@@ -273,3 +252,41 @@ def load_stock(sku):
         "reorder_date": _jodoo_date(d.get("recommended_shipin_date_by_amazon")),
         "as_of": (d.get("updateTime") or "")[:10],
     }
+
+
+def load_stock_all():
+    """Kéo CẢ form tồn kho 1 lần (lọc marketplace=Amazon.com, phân trang) → dict {sku: tồn kho}.
+    Form ~2.6k dòng, bị xoá-trắng-nạp-lại mỗi chiều nên là snapshot daily cả kho.
+    Cache ở tầng app (@st.cache_data) → mỗi SKU sau = tra RAM, không gọi lại Jodoo.
+    Lọc Amazon.com: SKU đa-market (US/CA/MX) có nhiều dòng; chỉ lấy dòng US (app US-focused)."""
+    base = (_cfg("jodoo", "base_url") or "https://api.jodoo.com/api").rstrip("/")
+    key = _cfg("jodoo", "api_key") or ""
+    app = _cfg("jodoo", "app_id"); entry = _cfg("jodoo", "entry_id")
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    out = {}
+    data_id = None
+    LIMIT = 1000
+    for _ in range(20):  # chặn vòng lặp vô hạn; 20×1000 thừa cho ~2.6k dòng
+        body = {"app_id": app, "entry_id": entry, "limit": LIMIT,
+                "filter": {"rel": "and", "cond": [
+                    {"field": "marketplace", "type": "text", "method": "eq", "value": ["Amazon.com"]}]}}
+        if data_id:
+            body["data_id"] = data_id   # phân trang theo cursor _id (Jodoo v5)
+        r = requests.post(f"{base}/v5/app/entry/data/list", headers=headers, json=body, timeout=60)
+        r.raise_for_status()
+        rows = r.json().get("data", []) or []
+        if not rows:
+            break
+        for d in rows:
+            sku = d.get("sku")
+            if sku and sku not in out:   # 1 dòng/SKU (form đã dedup theo ngày)
+                out[sku] = _map_stock_row(d)
+        if len(rows) < LIMIT:
+            break
+        data_id = rows[-1].get("_id")
+    return out
+
+
+def load_stock(sku):
+    """Tồn kho 1 SKU — tra trong bulk load_stock_all() (không gọi Jodoo riêng từng SKU). {} nếu không có."""
+    return load_stock_all().get(sku, {})

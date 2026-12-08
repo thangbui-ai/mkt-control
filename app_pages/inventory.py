@@ -486,19 +486,22 @@ _lc1, _lc2, _lc3, _lc4 = st.columns([1, 1, 1, 2])
 show_ideal = _lc1.checkbox("Ideal", value=True, help="= Target cover × velocity (mức tồn mục tiêu).")
 show_reorder = _lc2.checkbox("Reorder", value=True, help="= lead_time × velocity + Safety. Chạm mức này → đặt ngay.")
 show_safety = _lc3.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu.")
-with _lc4.popover("❓ Giải thích các chỉ số & cách tính", width="stretch"):
+with _lc4.popover("❓ Giải thích", width="stretch"):
     st.markdown(
-        "#### Chỉ số tồn kho & cách tính\n"
+        "#### Chỉ số & cách tính\n"
         "- **Velocity (bán/ngày)** = TB units bán **4 tuần trọn gần nhất** ÷ 7.\n"
         "- **Days of cover** = số ngày bán hết tồn **bán-được-ngay + đang về** (theo velocity).\n"
-        "- **Safety Stock** = `Buffer (ngày) × velocity` — đệm phòng bán nhanh/về trễ, muốn luôn còn.\n"
-        "- **Reorder Point** = `lead_time × velocity + Safety` — tồn chạm mức này thì **đặt ngay**; "
+        "- **Safety Stock** (mức đỏ) = `Buffer × velocity` — đệm phòng bán nhanh/về trễ, muốn luôn còn.\n"
+        "- **Reorder Point** (mức vàng) = `lead_time × velocity + Safety` — tồn chạm mức này → **đặt ngay**; "
         "khi lô mới về vừa tụt tới ~Safety, không cháy hàng.\n"
-        "- **Ideal / Target** = `Target cover (ngày) × velocity` — mức tồn mục tiêu muốn 'đặt đầy tới'.\n"
-        "- **Đặt ~ (phủ Xd)** = `Target cover × velocity − tồn hiện có` (bù cho đủ Target).\n"
-        "- **Phải đặt trước** = ngày hết hàng − lead_time.\n"
-        "- **Tồn trên chart** = *tồn đầu tuần* (trước khi trừ bán tuần đó); trừ dần theo thứ tự "
-        "FBA→Reserved→In-transfer→AWD→Khác→NCC (các lô)."
+        "- **Ideal / Target** (mức xanh) = `Target cover × velocity` — mức tồn mục tiêu 'đặt đầy tới'.\n"
+        "- **Đặt ~ (phủ Xd)** = `Target cover × velocity − tồn hiện có`.\n\n"
+        "#### Mốc dọc trên Forecast Chart\n"
+        "- **NOW (ngày)** = tuần hiện tại (điểm giao thoa thực↔forecast).\n"
+        "- **Reorder (ngày)** = ngày **phải đặt hàng trước** = ngày hết hàng − lead_time "
+        "(đặt muộn hơn thì lô mới về không kịp).\n"
+        "- **Out of stock (ngày)** = ngày **dự kiến hết hàng** (tồn chiếu về 0 theo số bán forecast, đã tính lô đang về).\n\n"
+        "*Tồn trên chart = tồn ĐẦU tuần (trước khi trừ bán tuần đó); trừ dần FBA→Reserved→In-transfer→AWD→Khác→NCC.*"
     )
 px = hist["wk"]; fx = proj_df["wk"]
 _allx = list(px)+list(fx); _tv = _allx[::2]
@@ -558,8 +561,8 @@ for _lbl, _val, _col in _levels:
                    annotation_text=f"{_lbl} ≈ {_val:.0f}u", annotation_position="top left",
                    annotation_font=dict(color=_col, size=10))
 vmark(figs, cur_wk, "#c47f17", f"NOW ({cur_wk:%d/%m/%y})")
-if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
-if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
+if stockout: vmark(figs, stockout, "#c0392b", f"Out of stock ({stockout:%d/%m/%y})")
+if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", f"Reorder ({reorder_by:%d/%m/%y})", y=0.9)
 # Thang trục: tồn ≤ 3× bán/tuần → KHÓA 2 trục cùng thang (so cột tồn vs line bán đúng tỉ lệ thật);
 # tồn > 3× bán → để 2 trục riêng tự co (tránh đường bán bị dí sát đáy khi tồn quá lớn).
 _sales_max = max(float(hist["units"].max() if len(hist) else 0),
@@ -574,37 +577,63 @@ if _stock_max <= 3*_sales_max:
     _axnote = "2 trục CÙNG thang (tồn ≈ bán → so trực tiếp)"
 else:
     _axnote = "2 trục RIÊNG thang (tồn ≫ bán)"
-figs.update_layout(title="Tồn kho theo lớp (tồn đầu tuần) + Số bán + mức Ideal/Reorder/Safety",
+figs.update_layout(title="Forecast Chart",
                    height=430, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
                    hovermode="x unified", yaxis=_yax, yaxis2=_yax2)
 st.plotly_chart(xfmt(figs), width="stretch")
 st.caption(f"ℹ️ {_axnote}. Tồn (vùng màu, trục trái) vs Bán/tuần (line đen, trục phải) · "
            "mức ngang Ideal/Reorder/Safety bật/tắt ở sidebar · ❓ nút giải thích chỉ số trong sidebar.")
 
+# Chuỗi tuần chung + helper lũy kế / năm-ngoái theo tuần (mốc từ ĐẦU KỲ = tuần hiển thị đầu)
+_wkall = list(px) + list(fx)
+_keys = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in _wkall]
+def _series_now(col):      # hist (thực) + proj (forecast) nối liền
+    return list(hist[col]) + list(proj_df[col])
+def _series_ly(m):         # năm ngoái theo tuần từ map
+    return [m.get(k) for k in _keys]
+def _cum(vals):
+    return list(np.cumsum([float(v or 0) for v in vals]))
+
 cc = st.columns(3)
-with cc[0]:
-    fig = go.Figure(); line(fig, px, hist["units"], "Thực", color="#1f4e79", lab="alt")
-    line(fig, fx, proj_df["units"], "Forecast", dash="dash", color="#e67e22", lab="all")
-    ly_trace(fig, yoy_u, "Năm ngoái"); nowline(fig)
-    fig.update_layout(title=f"Total unit — {method}", height=300, margin=dict(t=40, b=10),
-                      legend=dict(orientation="h", y=-0.3))
-    st.plotly_chart(xfmt(fig), width="stretch")
-with cc[1]:
-    figd = go.Figure(); line(figd, px, hist["spend"], "Thực", color="#2980b9", fmt="${:.0f}", lab="alt")
-    line(figd, fx, proj_df["spend"], "FC", dash="dash", color="#e67e22", fmt="${:.0f}", lab="all")
-    ly_trace(figd, yoy_s, "Năm ngoái"); nowline(figd)
-    figd.update_layout(title="Spend ($)", height=300, margin=dict(t=40, b=10),
-                       legend=dict(orientation="h", y=-0.3))
+with cc[0]:   # Total unit LŨY KẾ: hiện tại vs năm ngoái
+    figu = go.Figure()
+    figu.add_trace(go.Scatter(x=_wkall, y=_cum(_series_now("units")), name="Hiện tại",
+        mode="lines+markers", line=dict(color="#1f4e79"),
+        hovertemplate="Lũy kế nay: %{y:,.0f}u<extra></extra>"))
+    figu.add_trace(go.Scatter(x=_wkall, y=_cum(_series_ly(yoy_u)), name="Năm ngoái",
+        mode="lines", line=dict(color="#b0b0b0", dash="dot"),
+        hovertemplate="Lũy kế năm ngoái: %{y:,.0f}u<extra></extra>"))
+    nowline(figu)
+    figu.update_layout(title="Total unit — lũy kế (từ đầu kỳ)", height=300, margin=dict(t=40, b=10),
+                       hovermode="x unified", legend=dict(orientation="h", y=-0.3))
+    st.plotly_chart(xfmt(figu), width="stretch")
+with cc[1]:   # Spend lũy kế (CỘT, nay + năm ngoái) + TACoS lũy kế (ĐƯỜNG)
+    figd = go.Figure()
+    figd.add_trace(go.Bar(x=_wkall, y=_cum(_series_now("spend")), name="Spend nay (lũy kế)",
+        marker_color="#2980b9", hovertemplate="Spend lũy kế nay: $%{y:,.0f}<extra></extra>"))
+    figd.add_trace(go.Bar(x=_wkall, y=_cum(_series_ly(yoy_s)), name="Spend năm ngoái (lũy kế)",
+        marker_color="#c9d8ea", hovertemplate="Spend lũy kế năm ngoái: $%{y:,.0f}<extra></extra>"))
+    figd.add_trace(go.Scatter(x=_wkall, y=[cum.get(k) for k in _keys], name="TACoS lũy kế %",
+        yaxis="y2", mode="lines", line=dict(color="#c0392b"),
+        hovertemplate="TACoS lũy kế: %{y:.1f}%<extra></extra>"))
+    nowline(figd)
+    figd.update_layout(title="Spend lũy kế (cột) + TACoS (đường)", height=300, margin=dict(t=40, b=10),
+                       barmode="group", hovermode="x unified", legend=dict(orientation="h", y=-0.3),
+                       yaxis=dict(title="Spend $"),
+                       yaxis2=dict(title="TACoS %", overlaying="y", side="right", showgrid=False))
     st.plotly_chart(xfmt(figd), width="stretch")
-with cc[2]:
-    figt = go.Figure(); line(figt, px, hist["tacos"], "Tuần", color="#8e44ad", fmt="{:.0f}%", lab="alt")
-    figt.add_trace(go.Scatter(x=list(px)+list(fx),
-        y=[cum.get(pd.Timestamp(w).strftime("%Y-%m-%d")) for w in list(px)+list(fx)],
-        name="Lũy kế", mode="lines", line=dict(color="#c0392b")))
-    nowline(figt)
-    figt.update_layout(title="TACoS %", height=300, margin=dict(t=40, b=10),
-                       legend=dict(orientation="h", y=-0.3))
-    st.plotly_chart(xfmt(figt), width="stretch")
+with cc[2]:   # Giá bán: hiện tại vs năm ngoái (đường, không lũy kế)
+    figp = go.Figure()
+    figp.add_trace(go.Scatter(x=_wkall, y=_series_now("price"), name="Hiện tại",
+        mode="lines+markers", line=dict(color="#117a65"),
+        hovertemplate="Giá nay: $%{y:,.2f}<extra></extra>"))
+    figp.add_trace(go.Scatter(x=_wkall, y=_series_ly(yoy_price), name="Năm ngoái",
+        mode="lines", line=dict(color="#b0b0b0", dash="dot"),
+        hovertemplate="Giá năm ngoái: $%{y:,.2f}<extra></extra>"))
+    nowline(figp)
+    figp.update_layout(title="Giá bán ($)", height=300, margin=dict(t=40, b=10),
+                       hovermode="x unified", legend=dict(orientation="h", y=-0.3))
+    st.plotly_chart(xfmt(figp), width="stretch")
 
 st.caption("Nguồn: Supabase (inv_weekly_sku, MV refresh hằng ngày) · Tồn kho Jodoo (Sellerboard qua email) · "
            "Forecast theo phương pháp đã chọn (seed; sửa tay được).")

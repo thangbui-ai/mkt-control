@@ -213,25 +213,6 @@ with st.sidebar:
     buffer_days = st.number_input("Buffer / Safety (ngày)", 0, value=14, step=5,
                                   help="Số ngày hàng dự phòng — đệm phòng bán nhanh hơn / lô về trễ. "
                                        "Safety = buffer × velocity; Reorder = lead_time × velocity + Safety.")
-    st.caption("Mức ngang trên chart (tick để hiện/ẩn):")
-    lv1, lv2, lv3 = st.columns(3)
-    show_ideal = lv1.checkbox("Ideal", value=True, help="= Target cover × velocity (mức tồn mục tiêu).")
-    show_reorder = lv2.checkbox("Reorder", value=True, help="= lead_time × velocity + Safety. Chạm mức này → đặt ngay.")
-    show_safety = lv3.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu muốn giữ.")
-    with st.popover("❓ Giải thích các chỉ số & cách tính", width="stretch"):
-        st.markdown(
-            "#### Chỉ số tồn kho & cách tính\n"
-            "- **Velocity (bán/ngày)** = TB units bán **4 tuần trọn gần nhất** ÷ 7.\n"
-            "- **Days of cover** = số ngày bán hết tồn **bán-được-ngay + đang về** (theo velocity).\n"
-            "- **Safety Stock** = `Buffer (ngày) × velocity` — đệm phòng bán nhanh/về trễ, muốn luôn còn.\n"
-            "- **Reorder Point** = `lead_time × velocity + Safety` — tồn chạm mức này thì **đặt ngay**; "
-            "khi lô mới về vừa tụt tới ~Safety, không cháy hàng.\n"
-            "- **Ideal / Target** = `Target cover (ngày) × velocity` — mức tồn mục tiêu muốn 'đặt đầy tới'.\n"
-            "- **Đặt ~ (phủ Xd)** = `Target cover × velocity − tồn hiện có` (bù cho đủ Target).\n"
-            "- **Phải đặt trước** = ngày hết hàng − lead_time.\n"
-            "- **Tồn trên chart** = *tồn đầu tuần* (trước khi trừ bán tuần đó); trừ dần theo thứ tự "
-            "FBA→Reserved→In-transfer→AWD→Khác→NCC (các lô)."
-        )
 
 if not sku:
     st.info("Nhập SKU ở thanh bên để bắt đầu."); st.stop()
@@ -500,6 +481,25 @@ c[2].metric(f"Đặt ~ phủ {target_cover}d", f"{need_qty:,} u")
 
 # ── CHARTS
 st.markdown("### Biểu đồ (có forecast)")
+# Tick mức ngang + nút giải thích — để NGAY TRÊN chart cho dễ nhìn.
+_lc1, _lc2, _lc3, _lc4 = st.columns([1, 1, 1, 2])
+show_ideal = _lc1.checkbox("Ideal", value=True, help="= Target cover × velocity (mức tồn mục tiêu).")
+show_reorder = _lc2.checkbox("Reorder", value=True, help="= lead_time × velocity + Safety. Chạm mức này → đặt ngay.")
+show_safety = _lc3.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu.")
+with _lc4.popover("❓ Giải thích các chỉ số & cách tính", width="stretch"):
+    st.markdown(
+        "#### Chỉ số tồn kho & cách tính\n"
+        "- **Velocity (bán/ngày)** = TB units bán **4 tuần trọn gần nhất** ÷ 7.\n"
+        "- **Days of cover** = số ngày bán hết tồn **bán-được-ngay + đang về** (theo velocity).\n"
+        "- **Safety Stock** = `Buffer (ngày) × velocity` — đệm phòng bán nhanh/về trễ, muốn luôn còn.\n"
+        "- **Reorder Point** = `lead_time × velocity + Safety` — tồn chạm mức này thì **đặt ngay**; "
+        "khi lô mới về vừa tụt tới ~Safety, không cháy hàng.\n"
+        "- **Ideal / Target** = `Target cover (ngày) × velocity` — mức tồn mục tiêu muốn 'đặt đầy tới'.\n"
+        "- **Đặt ~ (phủ Xd)** = `Target cover × velocity − tồn hiện có` (bù cho đủ Target).\n"
+        "- **Phải đặt trước** = ngày hết hàng − lead_time.\n"
+        "- **Tồn trên chart** = *tồn đầu tuần* (trước khi trừ bán tuần đó); trừ dần theo thứ tự "
+        "FBA→Reserved→In-transfer→AWD→Khác→NCC (các lô)."
+    )
 px = hist["wk"]; fx = proj_df["wk"]
 _allx = list(px)+list(fx); _tv = _allx[::2]
 def xfmt(fig):

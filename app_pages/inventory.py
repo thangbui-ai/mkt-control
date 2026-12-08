@@ -87,23 +87,41 @@ with st.sidebar:
         _pl = ds.load_plan(sku) if sku else {}
     except Exception:
         _pl = {}
-    g, h = st.columns(2)
+    g, l = st.columns(2)
     other    = g.number_input("Khác", 0, value=int(sd.get("other", 0)), step=10, key=f"ot_{sku}",
                               help="inbound/3PL/sản xuất (Jodoo xấp xỉ = sent_to_awd)")
-    onorder  = h.number_input("NCC (PO)", 0, value=int(_pl.get("onorder", sd.get("onorder", 0))), step=50,
-                              key=f"po_{sku}", help="đơn đặt nhà cung cấp (tự lưu)")
-    j, l = st.columns(2)
-    _eta_def = datetime.date.fromisoformat(_pl["onorder_eta"]) if _pl.get("onorder_eta") else datetime.date(2027, 1, 15)
-    onorder_eta = j.date_input("ETA lô PO", value=_eta_def, key=f"eta_{sku}")
     arrive_wk = l.number_input("Về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
                                help="In-transfer/AWD/Khác vào kho sau mấy tuần")
-    if _pl.get("onorder") != int(onorder) or _pl.get("onorder_eta") != onorder_eta.isoformat():
+    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA riêng; nút ➕ thêm lô; tự lưu.
+    st.markdown("**📦 Lô đặt NCC** (SL + ETA mỗi lô)")
+    _bdb = _pl.get("batches", [])
+    _nkey = f"npo_{sku}"
+    if _nkey not in st.session_state:
+        st.session_state[_nkey] = max(1, len(_bdb))
+    n_po = min(3, max(1, st.session_state[_nkey]))
+    po_batches = []
+    for i in range(n_po):
+        _q0 = int(_bdb[i]["qty"]) if i < len(_bdb) else 0
+        _e0 = (datetime.date.fromisoformat(_bdb[i]["eta"])
+               if (i < len(_bdb) and _bdb[i].get("eta")) else datetime.date(2027, 1, 15))
+        pc1, pc2 = st.columns(2)
+        _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
+        _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
+        po_batches.append((_q, _e))
+    if n_po < 3 and st.button("➕ Thêm lô", key=f"addpo_{sku}"):
+        st.session_state[_nkey] = n_po + 1; st.rerun()
+    _ui_norm = [(int(q), e.isoformat()) for q, e in po_batches if q]
+    _db_norm = [(b["qty"], b.get("eta")) for b in _bdb]
+    if _ui_norm != _db_norm:
         try:
-            ds.save_plan(sku, onorder, onorder_eta)
+            ds.save_plan(sku, po_batches)
         except Exception as _ex:
-            st.warning(f"Chưa lưu được NCC/ETA: {_ex}")
-    if onorder > 0 and onorder_eta < datetime.date.today():
-        st.warning(f"⚠️ ETA lô NCC ({onorder_eta:%d/%m/%y}) ĐÃ QUA — kiểm tra hàng về chưa / cập nhật lại ETA.")
+            st.warning(f"Chưa lưu được NCC: {_ex}")
+    _po_total = sum(q for q, _ in po_batches if q)
+    st.caption(f"Tổng đang đặt NCC: **{_po_total:,}u** · {sum(1 for q, _ in po_batches if q)} lô")
+    for i, (q, e) in enumerate(po_batches):
+        if q and e < datetime.date.today():
+            st.warning(f"⚠️ Lô {i+1} NCC: ETA ({e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
     avail_now = fba+reserved+transfer+awd+other
     st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
     if sd.get("velocity_sb"):
@@ -295,15 +313,18 @@ uday = pd.DataFrame([[f"{num(0,i)/DAYS:.1f}" for i in range(n_fut)]], index=["un
 st.dataframe(uday, width="stretch")
 
 # ── chiếu tương lai
-remain = {"FBA": float(fba), "Reserved": float(reserved), "In-transfer": 0.0, "AWD": 0.0, "Khác": 0.0, "NCC": 0.0}
+remain = {"FBA": float(fba), "Reserved": float(reserved), "In-transfer": 0.0, "AWD": 0.0, "Khác": 0.0,
+          "NCC1": 0.0, "NCC2": 0.0, "NCC3": 0.0}
 incoming_soon = {"In-transfer": float(transfer), "AWD": float(awd), "Khác": float(other)}
-order = ["FBA", "Reserved", "In-transfer", "AWD", "Khác", "NCC"]
+order = ["FBA", "Reserved", "In-transfer", "AWD", "Khác", "NCC1", "NCC2", "NCC3"]
 proj = []; stockout = None
 for i, d in enumerate(fut_dates):
     tot = num(0, i); price = num(1, i); spd = num(2, i); note = str(fut_edit.iloc[3, i] or "")
     if i == int(arrive_wk):
         for nm, q in incoming_soon.items(): remain[nm] += q
-    if onorder and d.date() <= onorder_eta < (d+pd.Timedelta(days=DAYS)).date(): remain["NCC"] += onorder
+    for _bi, (_bq, _be) in enumerate(po_batches):   # mỗi lô NCC về ở tuần chứa ETA của nó
+        if _bq and d.date() <= _be < (d+pd.Timedelta(days=DAYS)).date():
+            remain[f"NCC{_bi+1}"] += _bq
     # TỒN ĐẦU TUẦN = sau khi cộng hàng về, TRƯỚC khi trừ bán tuần này → hiển thị (chart + lưới).
     # NOW sẽ hiện đúng tồn hiện tại (FBA+Reserved), không phải số đã trừ bán tuần hiện tại.
     start_layers = {nm: max(remain[nm], 0.0) for nm in order}
@@ -388,10 +409,10 @@ def gv_method(rec, where, wk): return fval(method_implied.get(wk), "int")
 rows = [("Tổng tồn còn lại", gv_rem, "int", "stock")]
 active = [nm for nm, q in [("FBA", fba), ("Reserved", reserved), ("In-transfer", transfer),
                            ("AWD", awd), ("Khác", other)] if q > 0]
-if onorder > 0: active.append("NCC")
+active += [f"NCC{i+1}" for i, (q, _) in enumerate(po_batches) if q]
 if stock_mode.startswith("Chi tiết"):
-    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD",
-           "Khác": "Khác", "NCC": "Đang đặt NCC"}
+    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD", "Khác": "Khác",
+           "NCC1": "NCC lô 1", "NCC2": "NCC lô 2", "NCC3": "NCC lô 3"}
     for nm in order:
         if nm in active: rows.append(("  • "+nmp[nm], gv_layer(nm), "int", "stock"))
 rows.append(("Total unit — hiện tại", gv_units, "int", "unit"))
@@ -475,8 +496,8 @@ def ly_trace(fig, m, name):
         y=[m.get(pd.Timestamp(d).strftime("%Y-%m-%d")) for d in list(px)+list(fx)],
         name=name, mode="lines", line=dict(dash="dot", color="#b0b0b0")))
 
-LAYER_C = {"FBA": "#1f4e79", "Reserved": "#5b9bd5", "In-transfer": "#70ad47",
-           "AWD": "#ffc000", "Khác": "#a5a5a5", "NCC": "#c55a11"}
+LAYER_C = {"FBA": "#1f4e79", "Reserved": "#5b9bd5", "In-transfer": "#70ad47", "AWD": "#ffc000",
+           "Khác": "#a5a5a5", "NCC1": "#c55a11", "NCC2": "#e8873c", "NCC3": "#f4b183"}
 def vmark(fig, x, color, text, y=1.0):
     xs = pd.Timestamp(x); fig.add_vline(x=xs, line_color=color, line_dash="dash")
     fig.add_annotation(x=xs, y=y, yref="paper", text=text, showarrow=False, yanchor="bottom",

@@ -114,30 +114,40 @@ def load_product(sku):
 
 
 # ─────────────────────────── NCC/ETA (Supabase table) ──────────────────────
+_PO_SUF = ["", "2", "3"]   # lô 1 = onorder/onorder_eta; lô 2/3 = onorder2.., onorder3..
+
+
 def load_plan(sku):
-    """{onorder:int, onorder_eta:'YYYY-MM-DD'} hoặc {}."""
+    """NCC tối đa 3 lô → [{qty:int, eta:'YYYY-MM-DD'|None}, ...] (chỉ lô có qty>0). {} rỗng nếu không có."""
     url, _ = _sb_base()
+    cols = ",".join([f"onorder{s},onorder_eta{s}" for s in _PO_SUF])
     r = _SESSION.get(f"{url}/rest/v1/inventory_planning",
                      headers=_sb_headers(),
-                     params={"sku": f"eq.{sku}", "select": "onorder,onorder_eta", "limit": 1},
-                     timeout=30)
+                     params={"sku": f"eq.{sku}", "select": cols, "limit": 1}, timeout=30)
     r.raise_for_status()
     rows = r.json() or []
     if not rows:
-        return {}
-    return {"onorder": int(rows[0].get("onorder") or 0),
-            "onorder_eta": rows[0].get("onorder_eta")}
+        return {"batches": []}
+    d = rows[0]
+    batches = []
+    for s in _PO_SUF:
+        q = d.get(f"onorder{s}")
+        if q:
+            batches.append({"qty": int(q), "eta": d.get(f"onorder_eta{s}")})
+    return {"batches": batches}
 
 
-def save_plan(sku, onorder, eta):
-    """Upsert 1 dòng NCC/ETA. eta = datetime.date. Trả True nếu OK."""
+def save_plan(sku, batches):
+    """Upsert NCC nhiều lô. batches = list (qty, eta:datetime.date|None), tối đa 3. Lô trống → null."""
     url, _ = _sb_base()
-    body = [{"sku": sku, "onorder": int(onorder),
-             "onorder_eta": eta.isoformat() if eta else None,
-             "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
+    row = {"sku": sku, "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}
+    for i, s in enumerate(_PO_SUF):
+        q, e = (batches[i] if i < len(batches) else (0, None))
+        row[f"onorder{s}"] = int(q) if q else None
+        row[f"onorder_eta{s}"] = e.isoformat() if (q and e) else None
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
     r = _SESSION.post(f"{url}/rest/v1/inventory_planning",
-                      headers=h, params={"on_conflict": "sku"}, json=body, timeout=30)
+                      headers=h, params={"on_conflict": "sku"}, json=[row], timeout=30)
     r.raise_for_status()
     return True
 

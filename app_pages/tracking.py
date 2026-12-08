@@ -46,20 +46,22 @@ C_SALES, C_SPEND, C_TACOS = "#4c9be8", "#1f3b8c", "#e8734c"
 
 
 # ---------------- data layer ----------------
-@st.cache_resource(show_spinner="Đang tải dữ liệu…")
+@st.cache_resource(show_spinner="Đang tải dữ liệu…", ttl=3600)
 def _dbfile():
-    """Cloud: tải tacos.duckdb từ Supabase Storage về file tạm. Dev: dùng file local."""
+    """Cloud: tải tacos.duckdb từ Supabase Storage (ttl 1h → tự bắt data mới, khỏi reboot tay). Dev: file local."""
     if CLOUD:
         dst = os.path.join(tempfile.gettempdir(), "tracking_tacos.duckdb")
+        tmp = dst + ".dl"
         url = f"{SB_URL}/storage/v1/object/{DB_BUCKET}/{DB_OBJECT}"
         r = requests.get(url, headers=_sbh(), timeout=180)
         r.raise_for_status()
-        with open(dst, "wb") as fh:
+        with open(tmp, "wb") as fh:
             fh.write(r.content)
+        os.replace(tmp, dst)   # atomic: tránh đọc file dở + không đè file đang mở
         return dst
     return LOCAL_DB
 
-@st.cache_resource
+@st.cache_resource(ttl=3600)
 def con():
     p = _dbfile()
     if not p or not os.path.exists(p):
@@ -67,12 +69,12 @@ def con():
         st.stop()
     return duckdb.connect(p, read_only=True)
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def meta():
     r = con().execute("SELECT min_date, max_date, n_rows, synced_at FROM meta").fetchone()
     return {"min": r[0], "max": r[1], "rows": r[2], "synced": r[3]}
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def opts(col):
     df = con().execute(f"SELECT DISTINCT {col} v FROM f WHERE {col} IS NOT NULL ORDER BY 1").df()
     return df["v"].tolist()
@@ -91,7 +93,7 @@ def run(sql, params):
     return con().execute(sql, params).df()
 
 # ---- KW chính (tag Rank): cloud = bảng duckdb `main_keywords` / dev = json ----
-@st.cache_data
+@st.cache_data(ttl=3600)
 def load_main_keywords():
     try:
         df = con().execute("SELECT asin, kw FROM main_keywords").df()

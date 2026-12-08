@@ -210,6 +210,28 @@ with st.sidebar:
     r1, r2 = st.columns(2)
     lead_time = r1.number_input("Lead time (ngày)", 0, value=45, step=5)
     target_cover = r2.number_input("Target cover (ngày)", 0, value=60, step=5)
+    buffer_days = st.number_input("Buffer / Safety (ngày)", 0, value=14, step=5,
+                                  help="Số ngày hàng dự phòng — đệm phòng bán nhanh hơn / lô về trễ. "
+                                       "Safety = buffer × velocity; Reorder = lead_time × velocity + Safety.")
+    st.caption("Mức ngang trên chart (tick để hiện/ẩn):")
+    lv1, lv2, lv3 = st.columns(3)
+    show_ideal = lv1.checkbox("Ideal", value=True, help="= Target cover × velocity (mức tồn mục tiêu).")
+    show_reorder = lv2.checkbox("Reorder", value=True, help="= lead_time × velocity + Safety. Chạm mức này → đặt ngay.")
+    show_safety = lv3.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu muốn giữ.")
+    with st.popover("❓ Giải thích các chỉ số & cách tính", width="stretch"):
+        st.markdown(
+            "#### Chỉ số tồn kho & cách tính\n"
+            "- **Velocity (bán/ngày)** = TB units bán **4 tuần trọn gần nhất** ÷ 7.\n"
+            "- **Days of cover** = số ngày bán hết tồn **bán-được-ngay + đang về** (theo velocity).\n"
+            "- **Safety Stock** = `Buffer (ngày) × velocity` — đệm phòng bán nhanh/về trễ, muốn luôn còn.\n"
+            "- **Reorder Point** = `lead_time × velocity + Safety` — tồn chạm mức này thì **đặt ngay**; "
+            "khi lô mới về vừa tụt tới ~Safety, không cháy hàng.\n"
+            "- **Ideal / Target** = `Target cover (ngày) × velocity` — mức tồn mục tiêu muốn 'đặt đầy tới'.\n"
+            "- **Đặt ~ (phủ Xd)** = `Target cover × velocity − tồn hiện có` (bù cho đủ Target).\n"
+            "- **Phải đặt trước** = ngày hết hàng − lead_time.\n"
+            "- **Tồn trên chart** = *tồn đầu tuần* (trước khi trừ bán tuần đó); trừ dần theo thứ tự "
+            "FBA→Reserved→In-transfer→AWD→Khác→NCC (các lô)."
+        )
 
 if not sku:
     st.info("Nhập SKU ở thanh bên để bắt đầu."); st.stop()
@@ -503,10 +525,11 @@ def vmark(fig, x, color, text, y=1.0):
     fig.add_annotation(x=xs, y=y, yref="paper", text=text, showarrow=False, yanchor="bottom",
                        font=dict(color=color, size=10))
 figs = go.Figure()
+# Từng lớp tồn = đường có MARKER, vẫn xếp chồng + PHỦ MÀU xuống trục X (stackgroup fill); hover ra số.
 for nm in order:
     if proj_df["L_"+nm].abs().sum() > 0:
-        figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=nm, mode="lines", stackgroup="one",
-            line=dict(width=0.5, color=LAYER_C[nm], shape="hv"),
+        figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=nm, mode="lines+markers", stackgroup="one",
+            line=dict(width=1.2, color=LAYER_C[nm]), marker=dict(size=5, color=LAYER_C[nm]),
             hovertemplate=f"{nm} (còn đầu tuần): %{{y:,.0f}}u<extra></extra>"))
 figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2",
     mode="lines+markers", line=dict(color="#222", width=2),
@@ -519,9 +542,21 @@ if show_insample and any(v is not None for v in bc_units):
     figs.add_trace(go.Scatter(x=px, y=bc_units, name="Dự báo (in-sample)", yaxis="y2",
         mode="lines", line=dict(color="#e67e22", width=1.5, dash="dot"), connectgaps=False,
         hovertemplate="In-sample: %{y:,.0f}u<extra></extra>"))
-tgt = target_cover*base_v
-if tgt > 0: figs.add_hline(y=tgt, line_dash="dot", line_color="#333",
-                          annotation_text=f"Target {target_cover}d ≈ {tgt:.0f}u", annotation_position="top left")
+# Mức ngang (stock-control chart): Ideal / Reorder / Safety — mỗi mức có ô tick hiện/ẩn ở sidebar.
+tgt = target_cover*base_v              # Ideal / Target
+safety_lv = buffer_days*base_v         # Safety Stock
+reorder_lv = lead_time*base_v + safety_lv   # Reorder Point
+_levels = []
+if show_ideal and tgt > 0:
+    _levels.append((f"Ideal (Target {target_cover}d)", tgt, "#2e7d32"))
+if show_reorder and reorder_lv > 0:
+    _levels.append(("Reorder Point", reorder_lv, "#f9a825"))
+if show_safety and safety_lv > 0:
+    _levels.append(("Safety Stock", safety_lv, "#c62828"))
+for _lbl, _val, _col in _levels:
+    figs.add_hline(y=_val, line_dash="dot", line_color=_col,
+                   annotation_text=f"{_lbl} ≈ {_val:.0f}u", annotation_position="top left",
+                   annotation_font=dict(color=_col, size=10))
 vmark(figs, cur_wk, "#c47f17", f"NOW ({cur_wk:%d/%m/%y})")
 if stockout: vmark(figs, stockout, "#c0392b", "Hết hàng")
 if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#e67e22", "Đặt trước", y=0.9)
@@ -530,19 +565,21 @@ if reorder_by and pd.Timestamp(reorder_by) >= cur_wk: vmark(figs, reorder_by, "#
 _sales_max = max(float(hist["units"].max() if len(hist) else 0),
                  float(proj_df["units"].max() if len(proj_df) else 0), 1.0)
 _stock_max = float(proj_df["total_rem"].max() if len(proj_df) else 0)
+_lvl_max = max([v for _, v, _ in _levels], default=0.0)   # để mức ngang không bị cắt
 _yax = dict(title="Tồn còn lại (u)")
 _yax2 = dict(title="Bán/tuần (u)", overlaying="y", side="right", showgrid=False)
 if _stock_max <= 3*_sales_max:
-    _cmax = max(_stock_max, _sales_max, tgt) * 1.08
+    _cmax = max(_stock_max, _sales_max, _lvl_max) * 1.08
     _yax["range"] = [0, _cmax]; _yax2["range"] = [0, _cmax]
     _axnote = "2 trục CÙNG thang (tồn ≈ bán → so trực tiếp)"
 else:
     _axnote = "2 trục RIÊNG thang (tồn ≫ bán)"
-figs.update_layout(title="Tồn kho theo lớp (tồn đầu tuần, bậc thang) + Số bán (thực→dự báo)",
-                   height=400, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
+figs.update_layout(title="Tồn kho theo lớp (tồn đầu tuần) + Số bán + mức Ideal/Reorder/Safety",
+                   height=430, margin=dict(t=40, b=10), legend=dict(orientation="h", y=-0.2),
                    hovermode="x unified", yaxis=_yax, yaxis2=_yax2)
 st.plotly_chart(xfmt(figs), width="stretch")
-st.caption(f"ℹ️ {_axnote}. Tồn (cột, trục trái) vs Bán/tuần (line, trục phải).")
+st.caption(f"ℹ️ {_axnote}. Tồn (vùng màu, trục trái) vs Bán/tuần (line đen, trục phải) · "
+           "mức ngang Ideal/Reorder/Safety bật/tắt ở sidebar · ❓ nút giải thích chỉ số trong sidebar.")
 
 cc = st.columns(3)
 with cc[0]:

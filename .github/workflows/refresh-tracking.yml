@@ -19,7 +19,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install deps
-        run: pip install --quiet duckdb pandas psycopg2-binary
+        run: pip install --quiet duckdb pandas psycopg2-binary google-auth requests
 
       - name: Build duckdb + upload Storage
         env:
@@ -28,4 +28,6 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           LARK_APP_ID: ${{ secrets.LARK_APP_ID }}
           LARK_APP_SECRET: ${{ secrets.LARK_APP_SECRET }}
+          JODOO_API_KEY: ${{ secrets.JODOO_API_KEY }}            # doc form Product lay link sheet (tag-sync)
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}          # service account doc Google Sheet MKL (tag-sync)
         run: python build_tracking_db.py incremental 30

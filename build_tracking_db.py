@@ -9,9 +9,15 @@ Bỏ cột raw_data (thủ phạm phình 3.8GB) → file chỉ vài chục MB, a
 Nguồn: ads.jodoo_sales (SỐ) + public.multi_channel_products (NHÃN, status CURRENT).
 """
 import os, sys, json, time, datetime, urllib.request
+import sync_mkl_tags
 
 try: sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception: pass
+
+def _heroA_asins(lark):
+    """ASIN score Hero/A tu Lark (de biet doc tag sheet nao)."""
+    return [r["ASIN"] for r in (lark or [])
+            if r.get("ASIN") and str(r.get("Product Score", "")).strip() in ("Hero", "A")]
 
 REF  = "imkodlhkcsbaacygdztq"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -227,6 +233,11 @@ def build():
     except Exception as e:
         print(f"  !! Lark pull loi, bo qua: {e}")
         lark = []
+    print("Sync tag MKL (sheet -> tracking_main_keywords)...")
+    try:
+        sync_mkl_tags.sync(_heroA_asins(lark))
+    except Exception as e:
+        print(f"  !! tag-sync loi, bo qua: {e}")
     print("Keo SQP (KW chinh tag Rank)...")
     try:
         sqp = pull_sqp()
@@ -359,6 +370,9 @@ def build_incremental(days=30):
     sch = pull_status_changes(); print(f"  change-points: {len(sch)}")
     try: lark = pull_lark_products()
     except Exception as e: print("  !! lark loi:", e); lark = []
+    print("Sync tag MKL (sheet -> tracking_main_keywords)...")
+    try: sync_mkl_tags.sync(_heroA_asins(lark))
+    except Exception as e: print("  !! tag-sync loi, bo qua:", e)
     try: sqp = pull_sqp()
     except Exception as e: print("  !! sqp loi:", e); sqp = []
     try: rnk = pull_rank()

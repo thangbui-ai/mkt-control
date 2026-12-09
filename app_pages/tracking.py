@@ -92,6 +92,31 @@ def where(f):
 def run(sql, params):
     return con().execute(sql, params).df()
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _hero_metrics(fhash, synced, bw, bp, asins, anc):
+    """Query nặng tab③ (metric 22 Hero + SKU chính) — cache theo (filter, phiên bản data)
+    để tick/chọn dòng KHỎI chạy lại. synced trong key → data mới (sau sync) tự invalidate."""
+    c7a, c7b = anc - dt.timedelta(days=6), anc
+    p7a, p7b = anc - dt.timedelta(days=13), anc - dt.timedelta(days=7)
+    y7a, y7b = anc - dt.timedelta(days=371), anc - dt.timedelta(days=365)
+    u14a = anc - dt.timedelta(days=13); d30 = anc - dt.timedelta(days=29)
+    ql = ",".join(["?"] * len(asins))
+    met = con().execute(f"""SELECT asin, any_value(product_name) name,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_cur,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_prev,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_yoy,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u14,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN sales END)    sales30,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN spend END)    spend30,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    units30,
+        sum(CASE WHEN date BETWEEN ? AND ? THEN sessions END) sess30
+      FROM f WHERE {bw} AND asin IN ({ql}) GROUP BY asin""",
+        [c7a, c7b, p7a, p7b, y7a, y7b, u14a, anc, d30, anc, d30, anc, d30, anc, d30, anc] + bp + asins).df()
+    smap = con().execute(f"""SELECT asin, sku FROM (
+        SELECT asin, sku, row_number() OVER (PARTITION BY asin ORDER BY sum(sales) DESC) rn
+        FROM f WHERE {bw} AND asin IN ({ql}) GROUP BY asin, sku) WHERE rn=1""", bp + asins).df()
+    return met, smap
+
 # ---- KW chính (tag Rank): cloud = bảng duckdb `main_keywords` / dev = json ----
 @st.cache_data(ttl=3600)
 def load_main_keywords():
@@ -110,6 +135,7 @@ def load_main_keywords():
         return {}
 
 # ---- stock tab③: cloud = Jodoo (data_sources.load_stock) / dev = stock.json ----
+@st.cache_data(ttl=1800, show_spinner=False)   # cache: khỏi gọi Jodoo ~22 lần MỖI lần tick/rerun (thủ phạm chính làm tick chậm trên cloud)
 def load_stock_map(skus):
     if CLOUD:
         import data_sources as ds
@@ -567,28 +593,12 @@ if TAB == VIEWS[2]:
         st.info("Chưa có Hero/A trong bảng Lark — chạy lại `1. Sync data.bat`.")
     else:
         anc = m["max"]
-        c7a, c7b = anc - dt.timedelta(days=6), anc
-        p7a, p7b = anc - dt.timedelta(days=13), anc - dt.timedelta(days=7)
-        y7a, y7b = anc - dt.timedelta(days=371), anc - dt.timedelta(days=365)
-        u14a = anc - dt.timedelta(days=13)
-        d30 = anc - dt.timedelta(days=29)
         asins = hero["asin"].dropna().tolist()
-        ql = ",".join(["?"] * len(asins))
         bw, bp = Wnd, list(Pnd)                       # BẢNG: lọc sidebar (trừ ngày — dùng cửa sổ u7/30d riêng)
         if not f.get("channel"): bw = bw + " AND sales_channel='AMZ-US'"   # mặc định US nếu chưa chọn channel
         cw, cp = W, list(P)                           # CHART: lọc sidebar ĐẦY ĐỦ (gồm cả ngày)
         if not f.get("channel"): cw = cw + " AND sales_channel='AMZ-US'"
-        met = run(f"""SELECT asin, any_value(product_name) name,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_cur,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_prev,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u7_yoy,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    u14,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN sales END)    sales30,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN spend END)    spend30,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN units END)    units30,
-            sum(CASE WHEN date BETWEEN ? AND ? THEN sessions END) sess30
-          FROM f WHERE {bw} AND asin IN ({ql}) GROUP BY asin""",
-            [c7a, c7b, p7a, p7b, y7a, y7b, u14a, anc, d30, anc, d30, anc, d30, anc, d30, anc] + bp + asins)
+        met, smap = _hero_metrics(fhash, m["synced"], bw, list(bp), asins, anc)
         h = hero.merge(met, on="asin", how="left")
         h["TACOS"] = h["spend30"] / h["sales30"].replace(0, pd.NA) * 100
         h["ΔU7"] = (h["u7_cur"] - h["u7_prev"]) / h["u7_prev"].replace(0, pd.NA) * 100
@@ -596,9 +606,6 @@ if TAB == VIEWS[2]:
         h["CVR"] = h["units30"] / h["sess30"].replace(0, pd.NA)
 
         # STOCK: cloud = Jodoo (data_sources.load_stock) / dev = stock.json (chung Inventory Planner)
-        smap = run(f"""SELECT asin, sku FROM (
-            SELECT asin, sku, row_number() OVER (PARTITION BY asin ORDER BY sum(sales) DESC) rn
-            FROM f WHERE {bw} AND asin IN ({ql}) GROUP BY asin, sku) WHERE rn=1""", bp + asins)
         a2s = dict(zip(smap["asin"], smap["sku"]))
         stockd, stock_asof = load_stock_map([s for s in a2s.values() if s])
         def _stk(asin):

@@ -51,7 +51,7 @@ def _read_mkl_tags(sid, sess):
     url = "https://sheets.googleapis.com/v4/spreadsheets/%s/values/%s" % (sid, MKL_RANGE)
     r = sess.get(url, timeout=60)
     if r.status_code != 200:
-        return None
+        return None, r.status_code
     vals = r.json().get("values", [])
     seen, out = set(), []
     for row in vals[1:]:   # bo dong header
@@ -61,7 +61,7 @@ def _read_mkl_tags(sid, sess):
             k = phrase.lower()
             if k not in seen:
                 seen.add(k); out.append(k)
-    return out
+    return out, 200
 
 
 def sync(asins):
@@ -104,12 +104,13 @@ def sync(asins):
     per_asin = {}
     for a, sid in ids.items():
         try:
-            kws = _read_mkl_tags(sid, sess)
+            kws, code = _read_mkl_tags(sid, sess)
         except Exception as e:
             print("    !! %s doc sheet loi, giu tag cu: %s" % (a, str(e)[:60]))
             continue
         if kws is None:
-            print("    !! %s khong doc duoc tab MKL (quyen/khong co tab?), giu tag cu" % a)
+            hint = "403=SA chua duoc share sheet" if code == 403 else ("400/404=khong co tab MKL hoac sid sai" if code in (400, 404) else "")
+            print("    !! %s khong doc duoc MKL (HTTP %s %s), giu tag cu" % (a, code, hint))
             continue
         per_asin[a] = kws
     if not per_asin:

@@ -98,7 +98,7 @@ def count_jodoo_month(y, m):
 
 def pull_mcp():
     return dbquery("SELECT sku,asin,product_name,product_line,brand,product_style_mkt,"
-                   "summarized_product_status,ads_specialist FROM public.multi_channel_products")
+                   "summarized_product_status,ads_specialist,product_channel_id FROM public.multi_channel_products")
 
 def pull_status_changes():
     # mốc ĐỔI status point-in-time per (sku, KÊNH) — channel = 3 token cuối product_channel_id (vd AMZ-US-HK03).
@@ -288,7 +288,9 @@ def build():
         FROM ldf WHERE \"ASIN\" IS NOT NULL""")
     # danh ba: 1 dong / sku (thuoc tinh san pham giong nhau moi kenh)
     con.execute("""CREATE TABLE mcp AS
-        SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY sku ORDER BY sku) rn FROM mdf) WHERE rn=1""")
+        SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY sku
+          ORDER BY CASE WHEN product_channel_id LIKE '%-AMZ-US-%' THEN 0 ELSE 1 END, product_channel_id) rn
+          FROM mdf) WHERE rn=1""")
     # lich su status (mốc đổi) per (sku, channel) de ASOF join theo dung kenh cua sale
     con.execute("CREATE TABLE statushist AS SELECT sku, channel, CAST(captured_at AS DATE) captured_at, status "
                 "FROM sdf ORDER BY sku, channel, captured_at")
@@ -409,7 +411,9 @@ def build_incremental(days=30):
         FROM ldf WHERE \"ASIN\" IS NOT NULL""")
     con.execute("DROP TABLE IF EXISTS mcp")
     con.execute("""CREATE TABLE mcp AS
-        SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY sku ORDER BY sku) rn FROM mdf) WHERE rn=1""")
+        SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY sku
+          ORDER BY CASE WHEN product_channel_id LIKE '%-AMZ-US-%' THEN 0 ELSE 1 END, product_channel_id) rn
+          FROM mdf) WHERE rn=1""")
     con.execute("DROP TABLE IF EXISTS statushist")
     con.execute("CREATE TABLE statushist AS SELECT sku, channel, CAST(captured_at AS DATE) captured_at, status "
                 "FROM sdf ORDER BY sku, channel, captured_at")

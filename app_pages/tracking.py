@@ -87,6 +87,13 @@ def where(f):
         v = f.get(key) or []
         if v:
             cl.append(f"{col} IN ({','.join(['?'] * len(v))})"); p += v
+    # lọc ASIN/SKU (chứa, nhiều từ cách nhau = OR)
+    terms = [t.strip() for t in (f.get("asin_sku") or "").replace(",", " ").split() if t.strip()]
+    if terms:
+        ors = []
+        for t in terms:
+            ors.append("(asin ILIKE ? OR sku ILIKE ?)"); p += [f"%{t}%", f"%{t}%"]
+        cl.append("(" + " OR ".join(ors) + ")")
     return " AND ".join(cl), p
 
 def run(sql, params):
@@ -223,6 +230,8 @@ with st.container(key="filterbar"):
         f["style"]      = fc[4].multiselect("Product Style", opts("style"))
         f["line"]       = fc[5].multiselect("Line", opts("line"))
         f["specialist"] = fc[6].multiselect("Ads Specialist", opts("specialist"))
+        f["asin_sku"]   = st.text_input("🔎 ASIN / SKU (chứa; nhiều cái cách nhau bởi dấu phẩy/khoảng trắng)",
+                                         key="flt_asinsku", placeholder="vd: B0DWJZ21CH, RB-9QHK").strip()
 W, P = where(f)
 PE = GRAN[gran]
 fhash = hashlib.md5(str((W, [str(x) for x in P], gran)).encode()).hexdigest()[:8]  # đổi filter → key bảng đổi → reset selection
@@ -470,6 +479,7 @@ if TAB == VIEWS[1]:
 
     pb = run(f"SELECT asin, any_value(product_name) product, any_value(status) status, "
              f"any_value(specialist) specialist, any_value(brand) brand, any_value(style) style, any_value(line) line, "
+             f"string_agg(DISTINCT sku, ', ') skus, "
              f"sum(units) units, sum(sales) sales, sum(spend) spend FROM f WHERE {W} AND {scond} AND asin IS NOT NULL "
              f"GROUP BY 1 HAVING sum(sales)>0 OR sum(spend)>0 ORDER BY spend DESC", P + sp_)
     pb = pb.merge(deltas("asin", f" AND {scond}", sp_), left_on="asin", right_on="g", how="left")
@@ -492,6 +502,8 @@ if TAB == VIEWS[1]:
         lf_brand = fcd[2].multiselect("Brand",          _o("brand"),      key=f"lbrand_{fhash}")
         lf_style = fcd[3].multiselect("Product Style",  _o("style"),      key=f"lstyle_{fhash}")
         lf_line  = fcd[4].multiselect("Line",           _o("line"),       key=f"lline_{fhash}")
+        lf_as    = st.text_input("🔎 ASIN / SKU (chứa; nhiều cái cách nhau bởi dấu phẩy/khoảng trắng)",
+                                 key=f"lasinsku_{fhash}", placeholder="vd: B0DWJZ, RB-9QHK").strip()
     n_before = len(pb)
     if sp_lo: pb = pb[pb["spend"] >= sp_lo]
     if sp_hi: pb = pb[pb["spend"] <= sp_hi]
@@ -502,7 +514,12 @@ if TAB == VIEWS[1]:
     if lf_brand: pb = pb[pb["brand"].isin(lf_brand)]
     if lf_style: pb = pb[pb["style"].isin(lf_style)]
     if lf_line:  pb = pb[pb["line"].isin(lf_line)]
-    bactive = any([sp_lo, sp_hi, sa_lo, sa_hi, lf_spec, lf_stat, lf_brand, lf_style, lf_line])
+    if lf_as:
+        _terms = [t.strip().lower() for t in lf_as.replace(",", " ").split() if t.strip()]
+        if _terms:
+            _hay = (pb["asin"].fillna("") + " " + pb["skus"].fillna("")).str.lower()
+            pb = pb[_hay.apply(lambda s: any(t in s for t in _terms))]
+    bactive = any([sp_lo, sp_hi, sa_lo, sa_hi, lf_spec, lf_stat, lf_brand, lf_style, lf_line, lf_as])
     if bactive:
         st.caption(f"⚙️ Đang lọc riêng: **{len(pb)}/{n_before}** sản phẩm. "
                    "% & Cán cân vẫn tính theo TỔNG bộ lọc chính (không đổi theo lọc riêng).")

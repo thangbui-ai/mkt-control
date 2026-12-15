@@ -6,11 +6,13 @@ Bộ đã chốt:
 - Auto (YoY / WMA 3 tuần)  [mặc định]: mỗi tuần có năm ngoái → YoY; không → WMA 3 tuần (cuốn chiếu).
 - Mùa vụ năm trước (YoY)
 - WMA 3 tuần (0.2/0.3/0.5)  — trung bình trượt có trọng số, CUỐN CHIẾU (tuần đã dự báo thành đầu vào tuần sau).
-- Damped Trend (φ=0.85)     — Holt's damped trend: bắt đà nhưng ghìm dần, cần ≥6 tuần.
-- Xu hướng tuyến tính       — hồi quy đường thẳng, không ghìm.
+- Market – Amazon OE (ngoài)   — mùa vụ từ report ngách Amazon OE (SV×CR / SV).
+- Đối thủ – SellerSprite (sales)— mùa vụ từ sales 1 ASIN đối thủ.
+- Root purchases (DataDive)    — mùa vụ từ xu hướng mua theo root keyword (gộp root chính của SKU).
+  Cả 3 method "ngoài" dùng chung engine seasonal: forecast = run-rate × seasonal[đích]/seasonal[nay].
 
 cur_seed: giá trị áp riêng cho TUẦN HIỆN TẠI (tuần đầu) — vd run-rate; đưa vào để cuốn chiếu dùng nó.
-(Treo: ARIMA, Regression nhân-quả — đã kiểm, giá→units R²~0 + sai dấu nên chưa dùng.)
+(Đã BỎ: Damped Trend, Xu hướng tuyến tính, EWMA, Holt-Winters đứng riêng, ARIMA, Regression nhân-quả.)
 """
 import numpy as np
 import pandas as pd
@@ -24,13 +26,7 @@ FC_NOTES = {
         "Bắt mùa vụ. Thiếu năm ngoái → tạm dùng WMA 3 tuần cuốn chiếu.",
     "WMA 3 tuần (0.2/0.3/0.5)":
         "**Trung bình trượt có trọng số, CUỐN CHIẾU**: mỗi tuần = 0.2×(tuần −3) + 0.3×(tuần −2) + 0.5×(tuần −1); "
-        "tuần vừa dự báo thành đầu vào cho tuần kế. Đơn giản, chống spike; **không bắt đà mạnh** (hàng tăng gắt → dùng Damped Trend).",
-    "Damped Trend (φ=0.85)":
-        "**Holt's damped trend**: nối theo độ dốc gần đây nhưng **độ dốc nhỏ dần ×0.85 mỗi tuần** → lên/xuống rồi "
-        "**tự phẳng**. Bắt đà mà không phóng lố. Cần ≥6 tuần; thiếu → lùi về WMA 3 tuần cuốn chiếu.",
-    "Xu hướng tuyến tính":
-        "**Hồi quy đường thẳng** trên ≤26 tuần gần, kéo dài ra. Bắt đà mạnh nhưng **KHÔNG ghìm** "
-        "(tăng phóng mãi / giảm về 0). Dùng khi chắc đà còn tiếp.",
+        "tuần vừa dự báo thành đầu vào cho tuần kế. Đơn giản, chống spike; **không bắt đà mạnh**.",
     "Market – Amazon OE (ngoài)":
         "**Giống YoY nhưng mùa vụ lấy từ data thị trường ngoài** (report ngách đã gán cho SKU). "
         "Neo = run-rate tuần hiện tại; nhân theo **chỉ số mùa vụ** của ngách: "
@@ -44,6 +40,13 @@ FC_NOTES = {
         "Sát units của mình hơn SV (vì là đơn vị bán thật của sản phẩm tương tự). "
         "⚠️ Sales SellerSprite là ƯỚC TÍNH + làm tròn thô (100/300/1000…) → ở mức thấp nhiễu nhiều; "
         "1 đối thủ dễ dính bất thường riêng (promo/hết hàng). SKU chưa gán → lùi WMA 3 tuần.",
+    "Root purchases (DataDive)":
+        "**Giống Market nhưng mùa vụ lấy từ XU HƯỚNG MUA theo root keyword** của sản phẩm "
+        "(root chính đã gán + trọng số cho SKU). Gộp các root (Σ trọng số × purchases/tháng) → khuôn mùa vụ; "
+        "`forecast = run-rate × seasonal[tháng đích] / seasonal[tháng này]`. "
+        "Hợp cho hàng mới chưa có năm ngoái nhưng biết root bán chính (nhiều năm root → khuôn mượt hơn). "
+        "⚠️ Cần nạp số purchases ở lưới '📊 Dữ liệu root purchases' đầu trang + gán root cho SKU; "
+        "chưa gán → lùi WMA 3 tuần.",
 }
 
 
@@ -131,23 +134,6 @@ def backcast(method, comp, hist_dates, yoy_u, yoy_ratio,
     a = [float(v) for v in comp["units"].values]
     wks = [pd.Timestamp(w) for w in comp["wk"]]
     pos = {w.strftime("%Y-%m-%d"): i for i, w in enumerate(wks)}
-    n = len(a)
-
-    damped_fit = None
-    lin_ab = None
-    lin_n = 0
-    if method.startswith("Damped") and n >= 6:
-        try:
-            from statsmodels.tsa.holtwinters import Holt
-            fit = Holt(np.asarray(a, dtype=float), damped_trend=True,
-                       initialization_method="estimated").fit(damping_trend=0.85)
-            damped_fit = [float(v) for v in fit.fittedvalues]
-        except Exception:
-            damped_fit = None
-    if method.startswith("Xu hướng"):
-        lin_n = min(n, 26)
-        if lin_n >= 2:
-            lin_ab = np.polyfit(np.arange(lin_n), a[-lin_n:], 1)
 
     def wma_at(i):
         if i is None or i < 1:
@@ -159,7 +145,7 @@ def backcast(method, comp, hist_dates, yoy_u, yoy_ratio,
         ds_ = pd.Timestamp(d).strftime("%Y-%m-%d")
         i = pos.get(ds_)
         v = None
-        if method.startswith("Market") or method.startswith("Đối thủ"):
+        if method.startswith("Market") or method.startswith("Đối thủ") or method.startswith("Root"):
             if market_seas and anchor_units and anchor_date is not None:
                 cf = _interp_factor(market_seas, anchor_date) or 1.0
                 v = max(0.0, float(anchor_units) * _interp_factor(market_seas, d) / cf)
@@ -174,14 +160,6 @@ def backcast(method, comp, hist_dates, yoy_u, yoy_ratio,
                 v = wma_at(i)
         elif method.startswith("WMA"):
             v = wma_at(i)
-        elif method.startswith("Damped"):
-            if damped_fit is not None and i is not None and i < len(damped_fit):
-                v = max(0.0, damped_fit[i])
-        elif method.startswith("Xu hướng"):
-            if lin_ab is not None and i is not None:
-                x = i - (n - lin_n)
-                if x >= 0:
-                    v = max(0.0, float(lin_ab[0] * x + lin_ab[1]))
         out.append(round(v) if v is not None else None)
     return out
 
@@ -199,36 +177,9 @@ def forecast(method, comp, fut_dates, yoy_u, yoy_ratio, growth, cur_seed=None, m
         if method.startswith("Mùa vụ") and not any(
                 yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d")) for d in fut_dates):
             note = "Chưa có data năm ngoái cho các tuần này → tạm dùng WMA 3 tuần cuốn chiếu."
-    elif method.startswith("Damped"):
-        ok = False
-        if len(y) >= 6:
-            try:
-                from statsmodels.tsa.holtwinters import Holt
-                fit = Holt(np.asarray(y, dtype=float), damped_trend=True,
-                           initialization_method="estimated").fit(damping_trend=0.85)
-                fc = [max(0.0, float(v)) for v in fit.forecast(H)]
-                band = 5*float(np.max(y[-8:]))
-                if max(fc) <= band:
-                    out, ok = fc, True
-            except Exception:
-                pass
-        if not ok:
-            note = f"Damped Trend cần ≥6 tuần ổn (hiện {len(y)}) → tạm dùng WMA 3 tuần cuốn chiếu."
-            out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
-        elif cur_seed is not None and out:
-            out[0] = float(cur_seed)   # run-rate áp cho tuần hiện tại; các tuần sau theo model
-    elif method.startswith("Xu hướng"):
-        n = min(len(y), 26)
-        if n >= 2:
-            a, b = np.polyfit(np.arange(n), y[-n:], 1)
-            out = [max(0, float(a*(n+i)+b)) for i in range(H)]
-        else:
-            out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
-        if cur_seed is not None and out:
-            out[0] = float(cur_seed)
-    elif method.startswith("Market") or method.startswith("Đối thủ"):
+    elif method.startswith("Market") or method.startswith("Đối thủ") or method.startswith("Root"):
         if not market_seas:
-            note = "SKU chưa gán report (hoặc report rỗng) → tạm dùng WMA 3 tuần cuốn chiếu."
+            note = "SKU chưa gán nguồn mùa vụ (report/root) hoặc nguồn rỗng → tạm dùng WMA 3 tuần cuốn chiếu."
             out = _roll_wma_yoy(y, fut_dates, {}, None, False, cur_seed)
         else:
             anchor = float(cur_seed) if cur_seed else _wma_of([float(x) for x in y])

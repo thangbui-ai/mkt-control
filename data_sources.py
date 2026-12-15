@@ -240,6 +240,107 @@ def upsert_market_report(niche, months, source="amazon_oe"):
     return len(body)
 
 
+# ─────────────────────────── Root purchases (Supabase tables) ──────────────
+# Kho root dùng CHUNG (lưới paste đầu trang): root_demand(root,year,month,purchases).
+# Map root→SKU (+trọng số): sku_roots(sku,root,weight). 1 SKU gộp nhiều root chính.
+def load_root_demand():
+    """Toàn bộ kho root → list {root, year, month, purchases}. [] nếu chưa có."""
+    url, _ = _sb_base()
+    r = _SESSION.get(f"{url}/rest/v1/root_demand", headers=_sb_headers(),
+                     params={"select": "root,year,month,purchases",
+                             "order": "root,year,month"}, timeout=30)
+    r.raise_for_status()
+    return r.json() or []
+
+
+def save_root_demand(rows):
+    """THAY TOÀN BỘ kho root (lưới = bản đầy đủ). rows = list {root, year, month, purchases}.
+    Full-replace: xoá hết rồi insert lại các ô có số (ô trống / dòng xoá tự biến mất).
+    ⚠️ Chỉ gọi khi đã đọc kho thành công — rows rỗng vẫn xoá sạch (user chủ ý)."""
+    url, _ = _sb_base()
+    clean = []
+    for d in rows:
+        root = (str(d.get("root") or "")).strip()
+        try:
+            yr = int(d["year"]); mo = int(d["month"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not root or not (1 <= mo <= 12):
+            continue
+        p = d.get("purchases")
+        if p in (None, ""):
+            continue
+        try:
+            p = float(p)
+        except (TypeError, ValueError):
+            continue
+        clean.append({"root": root, "year": yr, "month": mo, "purchases": p})
+    # xoá hết (year>=0 luôn đúng — filter bắt buộc của PostgREST) rồi insert
+    _SESSION.delete(f"{url}/rest/v1/root_demand", headers=_sb_headers(),
+                    params={"year": "gte.0"}, timeout=30).raise_for_status()
+    if clean:
+        h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+        _SESSION.post(f"{url}/rest/v1/root_demand", headers=h,
+                      params={"on_conflict": "root,year,month"}, json=clean,
+                      timeout=60).raise_for_status()
+    return len(clean)
+
+
+def load_sku_roots(sku):
+    """Root (+trọng số) đã gán cho SKU → [{root, weight}]. []"""
+    url, _ = _sb_base()
+    r = _SESSION.get(f"{url}/rest/v1/sku_roots", headers=_sb_headers(),
+                     params={"sku": f"eq.{sku}", "select": "root,weight",
+                             "order": "root"}, timeout=30)
+    r.raise_for_status()
+    return r.json() or []
+
+
+def save_sku_roots(sku, items):
+    """THAY TOÀN BỘ map root của 1 SKU. items = list {root, weight}. Full-replace per sku."""
+    url, _ = _sb_base()
+    _SESSION.delete(f"{url}/rest/v1/sku_roots", headers=_sb_headers(),
+                    params={"sku": f"eq.{sku}"}, timeout=30).raise_for_status()
+    body = []
+    for it in items:
+        root = (str(it.get("root") or "")).strip()
+        if not root:
+            continue
+        try:
+            w = float(it.get("weight", 1) or 1)
+        except (TypeError, ValueError):
+            w = 1.0
+        body.append({"sku": sku, "root": root, "weight": w})
+    if body:
+        h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+        _SESSION.post(f"{url}/rest/v1/sku_roots", headers=h,
+                      params={"on_conflict": "sku,root"}, json=body, timeout=30).raise_for_status()
+    return len(body)
+
+
+def combine_root_series(all_rows, weights):
+    """Gộp các root theo trọng số → (months:list['YYYY-MM-01'], vals). purchases[tháng] = Σ w×purchases.
+    all_rows = load_root_demand(); weights = {root: weight}. Dùng cho seasonal_factors.
+    Gộp SỐ TUYỆT ĐỐI trước (giữ tỉ lệ đóng góp đơn của từng root) rồi mới detrend ở seasonal_factors."""
+    agg = {}  # (year, month) -> weighted sum
+    for d in all_rows:
+        rt = d.get("root")
+        if rt not in weights:
+            continue
+        p = d.get("purchases")
+        if p in (None, ""):
+            continue
+        try:
+            key = (int(d["year"]), int(d["month"]))
+            agg[key] = agg.get(key, 0.0) + float(weights[rt]) * float(p)
+        except (TypeError, ValueError):
+            continue
+    if not agg:
+        return [], []
+    keys = sorted(agg.keys())
+    return [f"{y:04d}-{m:02d}-01" for (y, m) in keys], [agg[k] for k in keys]
+
+
 # ─────────────────────────── tồn kho (Jodoo) ───────────────────────────────
 def _jodoo_date(s):
     """'07.12.2026' → '2026-12-07'; else None."""

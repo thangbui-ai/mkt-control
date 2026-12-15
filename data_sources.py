@@ -4,13 +4,11 @@ Nguồn data cho Inventory Planner bản CLOUD (không DuckDB / stock.json / Cla
 
 - Số bán tuần  : Supabase RPC public.inv_weekly_sku(p_sku)  (jodoo_sales + fact_ads_daily, tuần CN, đã rải rollup)
 - Nhãn sản phẩm: Supabase public.multi_channel_products
-- Tồn kho      : Jodoo form (Sellerboard Inventory đổ qua email, refresh hằng ngày)
+- Tồn kho      : Supabase RPC public.inv_stock_all()  (ads.sellerboard_stock, tool SYNC Stock refresh ~09h VN)
 - NCC/ETA      : Supabase public.inventory_planning (đọc + upsert)
 
 Cấu hình đọc từ st.secrets (khi chạy Streamlit) HOẶC biến môi trường (khi test).
   [supabase] url, service_key     | SUPABASE_URL, SUPABASE_SERVICE_KEY
-  [jodoo]    base_url, api_key, app_id, entry_id
-             | JODOO_BASE_URL, JODOO_API_KEY, JODOO_APP_ID, JODOO_ENTRY_ID
 """
 import os
 import datetime
@@ -341,86 +339,53 @@ def combine_root_series(all_rows, weights):
     return [f"{y:04d}-{m:02d}-01" for (y, m) in keys], [agg[k] for k in keys]
 
 
-# ─────────────────────────── tồn kho (Jodoo) ───────────────────────────────
-def _jodoo_date(s):
-    """'07.12.2026' → '2026-12-07'; else None."""
-    if not s or not isinstance(s, str):
-        return None
-    s = s.strip()
-    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
-        try:
-            return datetime.datetime.strptime(s, fmt).date().isoformat()
-        except Exception:
-            continue
-    return None
-
-
-def _map_stock_row(d):
-    """1 dòng Jodoo → lớp app (fba/reserved/transfer/awd/other/onorder/velocity/reorder/as_of).
-    ⚠️ reserved = full reserved (gồm hàng khách đã đặt). other ≈ sent_to_awd (Jodoo không tách inbound/prep)."""
-    def n(k):
-        try:
-            return int(float(d.get(k) or 0))
-        except Exception:
-            return 0
-    reorder_qty = d.get("recommended_quantity_for__reordering")
-    if reorder_qty in (None, "", 0, "0"):
-        reorder_qty = d.get("recommended_shipin_quantity_by_amazon")
-    try:
-        reorder_qty = int(float(reorder_qty)) if reorder_qty not in (None, "") else 0
-    except Exception:
-        reorder_qty = 0
-    try:
-        vel = float(d.get("estimated_sales_velocity") or 0)
-    except Exception:
-        vel = 0.0
-    return {
-        "fba": n("fbafbm_stock"),
-        "reserved": n("reserved"),      # ⚠️ full reserved
-        "transfer": n("sent_to_fba"),
-        "awd": n("awd_stock"),
-        "other": n("sent_to_awd"),      # ⚠️ xấp xỉ
-        "onorder": n("ordered"),
-        "velocity_sb": vel,
-        "reorder_qty": reorder_qty,
-        "reorder_date": _jodoo_date(d.get("recommended_shipin_date_by_amazon")),
-        "as_of": (d.get("updateTime") or "")[:10],
-    }
-
-
+# ─────────────────────────── tồn kho (Supabase RPC) ────────────────────────
+# Nguồn: ads.sellerboard_stock (tool SYNC Stock Supabase, refresh ~09h VN) qua RPC
+# public.inv_stock_all() (schema ads không expose REST → đọc gián tiếp như inv_weekly_sku).
+# ⚠️ Nguồn này KHÔNG có 'ordered' (hàng đang đặt) + khuyến nghị reorder Amazon → để 0/None.
+#    reserved = full reserved (gồm hàng khách đã đặt). other = inbound_awd (hàng đang về AWD).
 def load_stock_all():
-    """Kéo CẢ form tồn kho 1 lần (lọc marketplace=Amazon.com, phân trang) → dict {sku: tồn kho}.
-    Form ~2.6k dòng, bị xoá-trắng-nạp-lại mỗi chiều nên là snapshot daily cả kho.
-    Cache ở tầng app (@st.cache_data) → mỗi SKU sau = tra RAM, không gọi lại Jodoo.
-    Lọc Amazon.com: SKU đa-market (US/CA/MX) có nhiều dòng; chỉ lấy dòng US (app US-focused)."""
-    base = (_cfg("jodoo", "base_url") or "https://api.jodoo.com/api").rstrip("/")
-    key = _cfg("jodoo", "api_key") or ""
-    app = _cfg("jodoo", "app_id"); entry = _cfg("jodoo", "entry_id")
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    """Kéo CẢ snapshot tồn kho 1 lần qua RPC → dict {sku: tồn kho} (US, 1 dòng/SKU mới nhất).
+    Cache ở tầng app (@st.cache_data) → mỗi SKU sau = tra RAM, không gọi lại."""
+    url, _ = _sb_base()
+    r = _SESSION.post(f"{url}/rest/v1/rpc/inv_stock_all",
+                      headers=_sb_headers(), json={}, timeout=60)
+    r.raise_for_status()
     out = {}
-    data_id = None
-    LIMIT = 1000
-    for _ in range(20):  # chặn vòng lặp vô hạn; 20×1000 thừa cho ~2.6k dòng
-        body = {"app_id": app, "entry_id": entry, "limit": LIMIT,
-                "filter": {"rel": "and", "cond": [
-                    {"field": "marketplace", "type": "text", "method": "eq", "value": ["Amazon.com"]}]}}
-        if data_id:
-            body["data_id"] = data_id   # phân trang theo cursor _id (Jodoo v5)
-        r = _SESSION.post(f"{base}/v5/app/entry/data/list", headers=headers, json=body, timeout=60)
-        r.raise_for_status()
-        rows = r.json().get("data", []) or []
-        if not rows:
-            break
-        for d in rows:
-            sku = d.get("sku")
-            if sku and sku not in out:   # 1 dòng/SKU (form đã dedup theo ngày)
-                out[sku] = _map_stock_row(d)
-        if len(rows) < LIMIT:
-            break
-        data_id = rows[-1].get("_id")
+    for d in r.json() or []:
+        sku = d.get("sku")
+        if not sku or sku in out:
+            continue
+
+        def n(k, _d=d):
+            try:
+                return int(float(_d.get(k) or 0))
+            except (TypeError, ValueError):
+                return 0
+        try:
+            vel = float(d.get("velocity") or 0)
+        except (TypeError, ValueError):
+            vel = 0.0
+        try:
+            dleft = float(d.get("days_left") or 0)
+        except (TypeError, ValueError):
+            dleft = 0.0
+        out[sku] = {
+            "fba": n("fba"),
+            "reserved": n("reserved"),       # ⚠️ full reserved
+            "transfer": n("transfer"),       # = sent_to_fba
+            "awd": n("awd"),
+            "other": n("other"),             # = inbound_awd
+            "onorder": 0,                    # nguồn mới không có 'ordered'
+            "velocity_sb": vel,
+            "days_left_sb": dleft,
+            "reorder_qty": 0,                # nguồn mới không có khuyến nghị reorder Amazon
+            "reorder_date": None,
+            "as_of": (str(d.get("as_of") or "")[:10]),
+        }
     return out
 
 
 def load_stock(sku):
-    """Tồn kho 1 SKU — tra trong bulk load_stock_all() (không gọi Jodoo riêng từng SKU). {} nếu không có."""
+    """Tồn kho 1 SKU — tra trong bulk load_stock_all() (không gọi riêng từng SKU). {} nếu không có."""
     return load_stock_all().get(sku, {})

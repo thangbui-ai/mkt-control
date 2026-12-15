@@ -2,9 +2,9 @@
 """
 Inventory / Demand & Restock Planner — per-SKU (WEEKLY, Chủ nhật). Bản CLOUD.
 
-DATA (đọc từ Supabase + Jodoo, không DuckDB/stock.json/Claude):
+DATA (đọc từ Supabase, không DuckDB/stock.json/Claude):
 - Số bán tuần : Supabase RPC inv_weekly_sku (MV refresh hằng ngày).
-- Tồn kho     : Jodoo (Sellerboard Inventory qua email, refresh hằng ngày).
+- Tồn kho     : Supabase RPC inv_stock_all (ads.sellerboard_stock, refresh ~09h VN).
 - NCC/ETA     : Supabase bảng inventory_planning (đọc + ghi).
 
 LOGIC (giữ nguyên bản local):
@@ -35,7 +35,7 @@ def load_product(sku):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_stock_all():
-    """Bulk cả form tồn kho 1 lần/30′ → dict {sku: tồn kho}. Mỗi SKU sau = tra RAM, 0 call Jodoo."""
+    """Bulk cả snapshot tồn kho 1 lần/30′ → dict {sku: tồn kho}. Mỗi SKU sau = tra RAM."""
     return ds.load_stock_all()
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -131,13 +131,13 @@ with st.sidebar:
         sd = load_stock_all().get(sku, {}) if sku else {}
     except Exception:
         sd = {}
-    st.caption(("Sellerboard qua Jodoo, " + str(sd.get("as_of", "?")) if sd
-                else "⏳ tồn kho đang cập nhật / chưa có trong Jodoo — thử lại sau.")
+    st.caption(("Sellerboard qua Supabase, " + str(sd.get("as_of", "?")) if sd
+                else "⏳ SKU chưa có trong snapshot tồn kho.")
                + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")
     a, b = st.columns(2)
     fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
     reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
-                              help="⚠️ Jodoo = full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
+                              help="⚠️ full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
     c, e = st.columns(2)
     transfer = c.number_input("In-transfer", 0, value=int(sd.get("transfer", 0)), step=10, key=f"tr_{sku}")
     awd      = e.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
@@ -147,7 +147,7 @@ with st.sidebar:
         _pl = {}
     g, l = st.columns(2)
     other    = g.number_input("Khác", 0, value=int(sd.get("other", 0)), step=10, key=f"ot_{sku}",
-                              help="inbound/3PL/sản xuất (Jodoo xấp xỉ = sent_to_awd)")
+                              help="inbound/3PL/sản xuất (= inbound_awd từ Sellerboard)")
     arrive_wk = l.number_input("Về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
                                help="In-transfer/AWD/Khác vào kho sau mấy tuần")
     # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA riêng; nút ➕ thêm lô; tự lưu.
@@ -183,9 +183,9 @@ with st.sidebar:
     avail_now = fba+reserved+transfer+awd+other
     st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
     if sd.get("velocity_sb"):
-        st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày · "
-                   + (f"restock {int(sd.get('reorder_qty', 0)):,}u trước {sd.get('reorder_date')}"
-                      if sd.get("reorder_qty") else "chưa cần restock"))
+        _dl = sd.get("days_left_sb")
+        st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày"
+                   + (f" · còn ~{int(_dl)} ngày tồn (Sellerboard ước tính)" if _dl else ""))
     if sd and fba+reserved == 0:
         st.warning("Bán-được-ngay (FBA+Reserved) = 0 → cháy hàng, chờ lô đang về.")
 
@@ -336,11 +336,11 @@ hist = comp.tail(n_hist).reset_index(drop=True)
 
 st.markdown(f"**{sku}** · `{info.get('asin','?')}` · {info.get('product_name','?')} · "
             f"{info.get('brand','?')} / {info.get('product_line','?')} · {info.get('status','?')}")
-st.caption(f"Số bán: Supabase (MV refresh hằng ngày) · Tồn kho: Jodoo as-of {sd.get('as_of','?')} · "
+st.caption(f"Số bán: Supabase (MV refresh hằng ngày) · Tồn kho: Sellerboard (Supabase) as-of {sd.get('as_of','?')} · "
            "data tự cập nhật, không cần bấm nút.")
 if not sd:
-    st.warning("⏳ **Chưa lấy được tồn kho từ Jodoo cho SKU này.** Jodoo nạp lại toàn bộ mỗi chiều "
-               "(~16–18h) — nếu đang trong khung giờ đó thì form đang nạp dở, **thử lại sau ít phút**. "
+    st.warning("⏳ **SKU này chưa có trong snapshot tồn kho** (ads.sellerboard_stock). "
+               "Có thể là SKU mới / ngừng bán / chưa sync đợt gần nhất. "
                "Số bán & forecast bên dưới vẫn đúng; phần tồn kho/restock đang tạm để 0.")
 
 def tail_mean(col, src=comp):

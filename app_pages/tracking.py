@@ -141,8 +141,8 @@ def load_main_keywords():
     except Exception:
         return {}
 
-# ---- stock tab③: cloud = Jodoo (data_sources.load_stock) / dev = stock.json ----
-@st.cache_data(ttl=1800, show_spinner=False)   # cache: khỏi gọi Jodoo ~22 lần MỖI lần tick/rerun (thủ phạm chính làm tick chậm trên cloud)
+# ---- stock tab③: cloud = Sellerboard qua Supabase (data_sources.load_stock) / dev = stock.json ----
+@st.cache_data(ttl=1800, show_spinner=False)   # cache: khỏi gọi Supabase ~22 lần MỖI lần tick/rerun (thủ phạm chính làm tick chậm trên cloud)
 def load_stock_map(skus):
     if CLOUD:
         import data_sources as ds
@@ -153,7 +153,7 @@ def load_stock_map(skus):
                 if d: out[s] = d
             except Exception:
                 pass
-        return out, "Jodoo (cập nhật hằng ngày)"
+        return out, "Sellerboard (Supabase, hằng ngày)"
     try:
         d = json.load(open(LOCAL_STOCK, encoding="utf-8"))
         asof = next((v.get("as_of") for v in d.values() if isinstance(v, dict) and v.get("as_of")), "—")
@@ -622,7 +622,7 @@ if TAB == VIEWS[2]:
         h["ΔU7_yoy"] = (h["u7_cur"] - h["u7_yoy"]) / h["u7_yoy"].replace(0, pd.NA) * 100
         h["CVR"] = h["units30"] / h["sess30"].replace(0, pd.NA)
 
-        # STOCK: cloud = Jodoo (data_sources.load_stock) / dev = stock.json (chung Inventory Planner)
+        # STOCK: cloud = Sellerboard qua Supabase (data_sources.load_stock) / dev = stock.json (chung Inventory Planner)
         a2s = dict(zip(smap["asin"], smap["sku"]))
         stockd, stock_asof = load_stock_map([s for s in a2s.values() if s])
         def _stk(asin):
@@ -720,7 +720,7 @@ if TAB == VIEWS[2]:
                         "U14": "{:.0f}", "U30": "{:.0f}"}, na_rep="—")
                .map(c_du, subset=["ΔU7"]).map(c_du, subset=["ΔU7 YoY"]).map(c_tac, subset=["TACOS"])
                .map(c_days, subset=["DaysLeft"]))
-        st.caption(f"📦 Stock = **{'Jodoo' if CLOUD else 'Sellerboard'}** (as-of **{stock_asof}**). "
+        st.caption(f"📦 Stock = **Sellerboard** (as-of **{stock_asof}**). "
                    "DaysLeft = (FBA+Reserved+Incoming) ÷ velocity · Incoming = transfer+awd+other.")
         sqp_max = pd.Timestamp(max(_wks)).date() if _wks else None
         st.caption(f"🔎 SQP (Supabase) tới tuần **{sqp_max}**" + ("" if sqp_max else " — chưa có data.")

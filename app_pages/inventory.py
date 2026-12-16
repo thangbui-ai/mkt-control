@@ -332,12 +332,16 @@ if method.startswith("Root"):
         if not sel_roots:
             st.info("Chưa pick root nào → forecast tạm dùng WMA 3 tuần cuốn chiếu.")
         else:
-            weights = {}
-            _wc = st.columns(min(len(sel_roots), 4))
-            for _i, _rt in enumerate(sel_roots):
-                weights[_rt] = _wc[_i % len(_wc)].number_input(
-                    f"Trọng số · {_rt}", 0.0, value=float(_cur_w.get(_rt, 1.0)), step=0.5,
-                    key=f"rw_{sku}_{_rt}", help="Đóng góp đơn tương đối của root (mặc định 1).")
+            # Bảng nhập TRỌNG SỐ = tỷ lệ đóng góp đơn của root cho SKU (1 dòng/root, sửa cột Trọng số).
+            # Chỉ TỶ LỆ quan trọng (1.5 : 1 = 3 : 2). Gộp = chuẩn-hoá mỗi root rồi ×trọng số (combine_root_series).
+            _wdf = pd.DataFrame([{"Root": rt, "Trọng số (đóng góp đơn)": float(_cur_w.get(rt, 1.0))}
+                                 for rt in sel_roots])
+            _wed = st.data_editor(
+                _wdf, width="stretch", hide_index=True, key=f"root_w_{sku}", disabled=["Root"],
+                column_config={"Trọng số (đóng góp đơn)": st.column_config.NumberColumn(
+                    "Trọng số (đóng góp đơn)", min_value=0.0, step=0.5, format="%.2f",
+                    help="Tỷ lệ đơn SKU này ra từ root đó (vd 5x7=1.5, không-size=1). Chỉ tỷ lệ quan trọng.")})
+            weights = {str(r["Root"]): float(r["Trọng số (đóng góp đơn)"] or 0) for _, r in _wed.iterrows()}
             _grid = {}
             for d in _rd_all:
                 if d["root"] in sel_roots:
@@ -349,7 +353,8 @@ if method.startswith("Root"):
                              width="stretch", hide_index=True,
                              column_config={"Năm": st.column_config.NumberColumn("Năm", format="%d"),
                                             **{mc: st.column_config.NumberColumn(mc, format="%d") for mc in MONTH_COLS}})
-                st.caption("Lưới chỉ xem — sửa số purchases thì vào **📊 KHO root purchases** đầu trang.")
+                st.caption("Bảng dưới **chỉ xem** (số từ kho) — sửa purchases thì vào **📊 KHO root purchases** đầu trang. "
+                           "Forecast = chuẩn-hoá mỗi root rồi gộp theo **trọng số** ở bảng trên.")
             if st.button("💾 Lưu pick + trọng số cho SKU", key=f"save_roots_{sku}"):
                 try:
                     ds.save_sku_roots(sku, [{"root": rt, "weight": w} for rt, w in weights.items()])

@@ -317,10 +317,14 @@ def save_sku_roots(sku, items):
 
 
 def combine_root_series(all_rows, weights):
-    """Gộp các root theo trọng số → (months:list['YYYY-MM-01'], vals). purchases[tháng] = Σ w×purchases.
-    all_rows = load_root_demand(); weights = {root: weight}. Dùng cho seasonal_factors.
-    Gộp SỐ TUYỆT ĐỐI trước (giữ tỉ lệ đóng góp đơn của từng root) rồi mới detrend ở seasonal_factors."""
-    agg = {}  # (year, month) -> weighted sum
+    """Gộp các root theo trọng số → (months:list['YYYY-MM-01'], vals). Dùng cho seasonal_factors.
+    all_rows = load_root_demand(); weights = {root: weight (= tỷ lệ đóng góp đơn cho SKU)}.
+
+    CHUẨN-HOÁ mỗi root về chỉ số (chia cho TRUNG BÌNH của chính nó) TRƯỚC khi ×trọng số, rồi mới cộng:
+        combined[tháng] = Σ_root  weight_root × (purchases_root[tháng] / mean_root)
+    → trọng số = đúng tỷ lệ ĐÓNG GÓP thật, KHÔNG bị scale thị trường lấn (root ngách to số thô lớn).
+    (Nếu cộng RAW thì root số thô lớn luôn nuốt ~hết dù trọng số nhỏ — xem PROJECT_LOG v14.6.2.)"""
+    by_root = {}  # root -> [((year,month), purchases)]
     for d in all_rows:
         rt = d.get("root")
         if rt not in weights:
@@ -329,10 +333,18 @@ def combine_root_series(all_rows, weights):
         if p in (None, ""):
             continue
         try:
-            key = (int(d["year"]), int(d["month"]))
-            agg[key] = agg.get(key, 0.0) + float(weights[rt]) * float(p)
+            by_root.setdefault(rt, []).append(((int(d["year"]), int(d["month"])), float(p)))
         except (TypeError, ValueError):
             continue
+    agg = {}  # (year, month) -> Σ weight × (purchases / mean_root)
+    for rt, series in by_root.items():
+        vals = [v for _, v in series]
+        mean = (sum(vals) / len(vals)) if vals else 0.0
+        if mean <= 0:
+            continue
+        w = float(weights[rt])
+        for key, v in series:
+            agg[key] = agg.get(key, 0.0) + w * (v / mean)
     if not agg:
         return [], []
     keys = sorted(agg.keys())

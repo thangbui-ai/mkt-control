@@ -42,10 +42,12 @@ FC_NOTES = {
         "1 đối thủ dễ dính bất thường riêng (promo/hết hàng). SKU chưa gán → lùi WMA 3 tuần.",
     "Root purchases (DataDive)":
         "**Giống Market nhưng mùa vụ lấy từ XU HƯỚNG MUA theo root keyword** của sản phẩm "
-        "(root chính đã gán + trọng số cho SKU). Gộp các root (Σ trọng số × purchases/tháng) → khuôn mùa vụ; "
-        "`forecast = run-rate × seasonal[tháng đích] / seasonal[tháng này]`. "
-        "Hợp cho hàng mới chưa có năm ngoái nhưng biết root bán chính (nhiều năm root → khuôn mượt hơn). "
-        "⚠️ Nhập số purchases ở '📊 KHO root purchases' (đầu trang) + **pick root** cho SKU ở lưới dưới; "
+        "(root chính đã pick + trọng số cho SKU). Gộp = **chuẩn-hoá mỗi root** (chia cho TB của nó) "
+        "**rồi ×trọng số** → khuôn mùa vụ; `forecast = run-rate × seasonal[tháng đích] / seasonal[tháng này]`. "
+        "**Trọng số = tỷ lệ đóng góp đơn** của root cho SKU (vd 5x7=1.5, không-size=1 — chỉ tỷ lệ quan trọng); "
+        "chuẩn-hoá nên root ngách TO không tự lấn, trọng số mới ăn đúng. "
+        "Hợp hàng mới chưa có năm ngoái nhưng biết root bán chính (nhiều năm root → khuôn mượt hơn). "
+        "⚠️ Nhập purchases ở '📊 KHO root purchases' (đầu trang) + **pick root** + chỉnh trọng số ở lưới dưới; "
         "chưa pick → lùi WMA 3 tuần.",
 }
 

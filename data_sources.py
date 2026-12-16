@@ -119,10 +119,11 @@ _IT_SUF = ["1", "2", "3"]   # In-transfer: intransfer1/intransfer_eta1, ...2, ..
 
 
 def load_plan(sku):
-    """NCC (onorder*) + In-transfer (intransfer*), mỗi loại tối đa 3 lô, mỗi lô {qty:int, eta:'YYYY-MM-DD'|None}.
-    → {"ncc":[...], "intransfer":[...]} (chỉ lô có qty>0)."""
+    """NCC (onorder*) + In-transfer (intransfer*), mỗi loại tối đa 3 lô.
+    NCC lô có thêm cờ `planned` (dự kiến chưa đặt). → {"ncc":[{qty,eta,planned}], "intransfer":[{qty,eta}]}."""
     url, _ = _sb_base()
     cols = ",".join([f"onorder{s},onorder_eta{s}" for s in _PO_SUF]
+                    + [f"onorder_planned{i+1}" for i in range(3)]
                     + [f"intransfer{s},intransfer_eta{s}" for s in _IT_SUF])
     r = _SESSION.get(f"{url}/rest/v1/inventory_planning",
                      headers=_sb_headers(),
@@ -132,21 +133,26 @@ def load_plan(sku):
     if not rows:
         return {"ncc": [], "intransfer": []}
     d = rows[0]
-    ncc = [{"qty": int(d[f"onorder{s}"]), "eta": d.get(f"onorder_eta{s}")}
-           for s in _PO_SUF if d.get(f"onorder{s}")]
+    ncc = [{"qty": int(d[f"onorder{s}"]), "eta": d.get(f"onorder_eta{s}"),
+            "planned": bool(d.get(f"onorder_planned{i+1}"))}
+           for i, s in enumerate(_PO_SUF) if d.get(f"onorder{s}")]
     it = [{"qty": int(d[f"intransfer{s}"]), "eta": d.get(f"intransfer_eta{s}")}
           for s in _IT_SUF if d.get(f"intransfer{s}")]
     return {"ncc": ncc, "intransfer": it}
 
 
 def save_plan(sku, ncc_batches, it_batches):
-    """Upsert NCC + In-transfer, mỗi loại tối đa 3 lô = list (qty, eta:datetime.date|None). Lô trống → null."""
+    """Upsert NCC + In-transfer, mỗi loại tối đa 3 lô. Lô trống → null.
+    NCC lô = (qty, eta:date|None, planned:bool) (planned optional, mặc định False); In-transfer = (qty, eta)."""
     url, _ = _sb_base()
     row = {"sku": sku, "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}
     for i, s in enumerate(_PO_SUF):
-        q, e = (ncc_batches[i] if i < len(ncc_batches) else (0, None))
+        b = ncc_batches[i] if i < len(ncc_batches) else (0, None, False)
+        q, e = b[0], b[1]
+        planned = bool(b[2]) if len(b) > 2 else False
         row[f"onorder{s}"] = int(q) if q else None
         row[f"onorder_eta{s}"] = e.isoformat() if (q and e) else None
+        row[f"onorder_planned{i+1}"] = planned if q else False
     for i, s in enumerate(_IT_SUF):
         q, e = (it_batches[i] if i < len(it_batches) else (0, None))
         row[f"intransfer{s}"] = int(q) if q else None

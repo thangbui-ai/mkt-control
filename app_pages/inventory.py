@@ -176,8 +176,8 @@ with st.sidebar:
     arrive_wk = e.number_input("AWD về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
                                help="AWD vào kho sau mấy tuần (mặc định 1).")
 
-    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA riêng; nút ➕ thêm lô.
-    st.markdown("**📦 Lô đặt NCC** (SL + ETA mỗi lô)")
+    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA + cờ "dự kiến (chưa đặt)"; nút ➕ thêm lô.
+    st.markdown("**📦 Lô đặt NCC** (SL + ETA + dự kiến mỗi lô)")
     _bdb = _pl.get("ncc", [])
     _nkey = f"npo_{sku}"
     if _nkey not in st.session_state:
@@ -188,10 +188,13 @@ with st.sidebar:
         _q0 = int(_bdb[i]["qty"]) if i < len(_bdb) else 0
         _e0 = (datetime.date.fromisoformat(_bdb[i]["eta"])
                if (i < len(_bdb) and _bdb[i].get("eta")) else datetime.date(2027, 1, 15))
+        _p0 = bool(_bdb[i].get("planned")) if i < len(_bdb) else False
         pc1, pc2 = st.columns(2)
         _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
         _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
-        po_batches.append((_q, _e))
+        _p = st.checkbox(f"Lô {i+1}: dự kiến (chưa đặt)", value=_p0, key=f"pop_{sku}_{i}",
+                         help="Tick = lô mới DỰ TÍNH đặt, chưa đặt thật — vẫn tính vào chiếu tồn dự kiến.")
+        po_batches.append((_q, _e, _p))
     _pob1, _pob2 = st.columns(2)
     if n_po < 3 and _pob1.button("➕ Thêm lô", key=f"addpo_{sku}"):
         st.session_state[_nkey] = n_po + 1; st.rerun()
@@ -199,8 +202,8 @@ with st.sidebar:
         st.session_state[_nkey] = n_po - 1; st.rerun()
 
     # tự lưu cả In-transfer + NCC khi đổi
-    _ui_ncc = [(int(q), e.isoformat()) for q, e in po_batches if q]
-    _db_ncc = [(b["qty"], b.get("eta")) for b in _bdb]
+    _ui_ncc = [(int(q), e.isoformat(), bool(p)) for q, e, p in po_batches if q]
+    _db_ncc = [(b["qty"], b.get("eta"), bool(b.get("planned"))) for b in _bdb]
     _ui_it = [(int(q), e.isoformat()) for q, e in it_batches if q]
     _db_it = [(b["qty"], b.get("eta")) for b in _itdb]
     if _ui_ncc != _db_ncc or _ui_it != _db_it:
@@ -208,14 +211,16 @@ with st.sidebar:
             ds.save_plan(sku, po_batches, it_batches)
         except Exception as _ex:
             st.warning(f"Chưa lưu được kế hoạch: {_ex}")
-    _po_total = sum(q for q, _ in po_batches if q)
+    _po_ordered = sum(q for q, _e, p in po_batches if q and not p)
+    _po_planned = sum(q for q, _e, p in po_batches if q and p)
     st.caption(f"In-transfer: **{transfer:,}u** · {sum(1 for q,_ in it_batches if q)} lô  |  "
-               f"NCC: **{_po_total:,}u** · {sum(1 for q, _ in po_batches if q)} lô")
+               f"NCC: **{_po_ordered:,}u** đã đặt"
+               + (f" + **{_po_planned:,}u** dự kiến" if _po_planned else ""))
     for i, (q, _e) in enumerate(it_batches):
         if q and _e < datetime.date.today():
             st.warning(f"⚠️ Lô {i+1} In-transfer: ngày vào ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng.")
-    for i, (q, _e) in enumerate(po_batches):
-        if q and _e < datetime.date.today():
+    for i, (q, _e, p) in enumerate(po_batches):
+        if q and not p and _e < datetime.date.today():
             st.warning(f"⚠️ Lô {i+1} NCC: ETA ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
     avail_now = fba+reserved+transfer+awd
     st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
@@ -483,7 +488,7 @@ for i, d in enumerate(fut_dates):
     for (_bq, _be) in it_batches:                   # mỗi lô In-transfer về ở tuần chứa NGÀY của nó (gộp 1 layer)
         if _bq and d.date() <= _be < (d+pd.Timedelta(days=DAYS)).date():
             remain["In-transfer"] += _bq
-    for _bi, (_bq, _be) in enumerate(po_batches):   # mỗi lô NCC về ở tuần chứa ETA của nó
+    for _bi, (_bq, _be, _bp) in enumerate(po_batches):   # mỗi lô NCC về ở tuần chứa ETA (dự kiến vẫn cộng)
         if _bq and d.date() <= _be < (d+pd.Timedelta(days=DAYS)).date():
             remain[f"NCC{_bi+1}"] += _bq
     # TỒN ĐẦU TUẦN = sau khi cộng hàng về, TRƯỚC khi trừ bán tuần này → hiển thị (chart + lưới).
@@ -570,10 +575,15 @@ def gv_method(rec, where, wk): return fval(method_implied.get(wk), "int")
 rows = [("Tổng tồn còn lại", gv_rem, "int", "stock")]
 active = [nm for nm, q in [("FBA", fba), ("Reserved", reserved), ("In-transfer", transfer),
                            ("AWD", awd)] if q > 0]
-active += [f"NCC{i+1}" for i, (q, _) in enumerate(po_batches) if q]
+active += [f"NCC{i+1}" for i, (q, _e, _p) in enumerate(po_batches) if q]
+# nhãn NCC động: lô dự kiến (chưa đặt) gắn hậu tố "(dự kiến)"
+ncc_label = {}
+for i in range(3):
+    _bb = po_batches[i] if i < len(po_batches) else None
+    _pp = bool(_bb[2]) if (_bb and len(_bb) > 2) else False
+    ncc_label[f"NCC{i+1}"] = f"NCC lô {i+1}" + (" (dự kiến)" if _pp else "")
 if stock_mode.startswith("Chi tiết"):
-    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD",
-           "NCC1": "NCC lô 1", "NCC2": "NCC lô 2", "NCC3": "NCC lô 3"}
+    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD", **ncc_label}
     for nm in order:
         if nm in active: rows.append(("  • "+nmp[nm], gv_layer(nm), "int", "stock"))
 rows.append(("Total unit — hiện tại", gv_units, "int", "unit"))
@@ -689,9 +699,9 @@ figs = go.Figure()
 # Từng lớp tồn = đường có MARKER, vẫn xếp chồng + PHỦ MÀU xuống trục X (stackgroup fill); hover ra số.
 for nm in order:
     if proj_df["L_"+nm].abs().sum() > 0:
-        figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=nm, mode="lines+markers", stackgroup="one",
+        figs.add_trace(go.Scatter(x=fx, y=proj_df["L_"+nm], name=ncc_label.get(nm, nm), mode="lines+markers", stackgroup="one",
             line=dict(width=1.2, color=LAYER_C[nm]), marker=dict(size=5, color=LAYER_C[nm]),
-            hovertemplate=f"{nm} (còn đầu tuần): %{{y:,.0f}}u<extra></extra>"))
+            hovertemplate=f"{ncc_label.get(nm, nm)} (còn đầu tuần): %{{y:,.0f}}u<extra></extra>"))
 figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2",
     mode="lines+markers", line=dict(color="#222", width=2),
     hovertemplate="Bán thực: %{y:,.0f}u<extra></extra>"))

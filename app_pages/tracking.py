@@ -543,7 +543,8 @@ if TAB == VIEWS[1]:
     st.caption("Bấm 1 dòng = chọn 1 ASIN · giữ **Ctrl/Cmd** bấm = chọn nhiều · **Shift** = dải "
                "(chọn xong hiện nút đánh dấu **Xử lý** bên dưới: ⬜ Chưa · 🔄 Đang · ✅ Xong). "
                "**Cán cân** = %Spend−%Sales (pp): + đỏ = chi lệch hơn bán · − xanh = bán hơn chi.")
-    pev = st.dataframe(make_styler(pdisp), width="stretch", height=740, hide_index=True,
+    _h = min(740, 36 * (len(pdisp) + 1) + 3)   # co theo số dòng, trần 740 (tránh khung trống khi lọc còn ít dòng)
+    pev = st.dataframe(make_styler(pdisp), width="stretch", height=_h, hide_index=True,
                        on_select="rerun", selection_mode="multi-row", key=f"prodtbl_{fhash}_{pick}_{bhash}",
                        column_config={"Sản phẩm": st.column_config.TextColumn(width="large")})
     asins = [str(pdisp.iloc[i]["ASIN"]) for i in pickrows(pev)]

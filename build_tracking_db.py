@@ -318,6 +318,11 @@ def build():
         FROM b2
         ASOF LEFT JOIN statushist sh
           ON b2.sku = sh.sku AND b2.chankey = sh.channel AND b2.date >= sh.captured_at""")
+    # refresh current-attrs (status/specialist/brand/line/style) cho TOAN BO f tu mcp tuoi
+    # (status la "hien tai" -> dong nhat moi ngay; tranh stale + any_value nhat bua)
+    con.execute("""UPDATE f SET status=m.summarized_product_status, specialist=m.ads_specialist,
+                     brand=m.brand, line=m.product_line, style=m.product_style_mkt
+                   FROM mcp m WHERE f.sku=m.sku""")
     con.execute("""CREATE TABLE meta AS SELECT max(date) AS max_date, min(date) AS min_date,
                    count(*) AS n_rows, now() AS synced_at FROM f""")
     info = con.execute("SELECT * FROM meta").fetchone()
@@ -438,6 +443,10 @@ def build_incremental(days=30):
         SELECT b2.* EXCLUDE (chankey), sh.status AS status_pit
         FROM b2 ASOF LEFT JOIN statushist sh
           ON b2.sku = sh.sku AND b2.chankey = sh.channel AND b2.date >= sh.captured_at""")
+    # refresh current-attrs cho TOAN BO f (ca dong cu >30d, von giu status baked cu/stale) tu mcp tuoi
+    con.execute("""UPDATE f SET status=m.summarized_product_status, specialist=m.ads_specialist,
+                     brand=m.brand, line=m.product_line, style=m.product_style_mkt
+                   FROM mcp m WHERE f.sku=m.sku""")
     con.execute("DROP TABLE IF EXISTS meta")
     con.execute("CREATE TABLE meta AS SELECT max(date) AS max_date, min(date) AS min_date, "
                 "count(*) AS n_rows, now() AS synced_at FROM f")

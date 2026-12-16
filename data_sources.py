@@ -115,34 +115,42 @@ def load_product(sku):
 _PO_SUF = ["", "2", "3"]   # lô 1 = onorder/onorder_eta; lô 2/3 = onorder2.., onorder3..
 
 
+_IT_SUF = ["1", "2", "3"]   # In-transfer: intransfer1/intransfer_eta1, ...2, ...3
+
+
 def load_plan(sku):
-    """NCC tối đa 3 lô → [{qty:int, eta:'YYYY-MM-DD'|None}, ...] (chỉ lô có qty>0). {} rỗng nếu không có."""
+    """NCC (onorder*) + In-transfer (intransfer*), mỗi loại tối đa 3 lô, mỗi lô {qty:int, eta:'YYYY-MM-DD'|None}.
+    → {"ncc":[...], "intransfer":[...]} (chỉ lô có qty>0)."""
     url, _ = _sb_base()
-    cols = ",".join([f"onorder{s},onorder_eta{s}" for s in _PO_SUF])
+    cols = ",".join([f"onorder{s},onorder_eta{s}" for s in _PO_SUF]
+                    + [f"intransfer{s},intransfer_eta{s}" for s in _IT_SUF])
     r = _SESSION.get(f"{url}/rest/v1/inventory_planning",
                      headers=_sb_headers(),
                      params={"sku": f"eq.{sku}", "select": cols, "limit": 1}, timeout=30)
     r.raise_for_status()
     rows = r.json() or []
     if not rows:
-        return {"batches": []}
+        return {"ncc": [], "intransfer": []}
     d = rows[0]
-    batches = []
-    for s in _PO_SUF:
-        q = d.get(f"onorder{s}")
-        if q:
-            batches.append({"qty": int(q), "eta": d.get(f"onorder_eta{s}")})
-    return {"batches": batches}
+    ncc = [{"qty": int(d[f"onorder{s}"]), "eta": d.get(f"onorder_eta{s}")}
+           for s in _PO_SUF if d.get(f"onorder{s}")]
+    it = [{"qty": int(d[f"intransfer{s}"]), "eta": d.get(f"intransfer_eta{s}")}
+          for s in _IT_SUF if d.get(f"intransfer{s}")]
+    return {"ncc": ncc, "intransfer": it}
 
 
-def save_plan(sku, batches):
-    """Upsert NCC nhiều lô. batches = list (qty, eta:datetime.date|None), tối đa 3. Lô trống → null."""
+def save_plan(sku, ncc_batches, it_batches):
+    """Upsert NCC + In-transfer, mỗi loại tối đa 3 lô = list (qty, eta:datetime.date|None). Lô trống → null."""
     url, _ = _sb_base()
     row = {"sku": sku, "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}
     for i, s in enumerate(_PO_SUF):
-        q, e = (batches[i] if i < len(batches) else (0, None))
+        q, e = (ncc_batches[i] if i < len(ncc_batches) else (0, None))
         row[f"onorder{s}"] = int(q) if q else None
         row[f"onorder_eta{s}"] = e.isoformat() if (q and e) else None
+    for i, s in enumerate(_IT_SUF):
+        q, e = (it_batches[i] if i < len(it_batches) else (0, None))
+        row[f"intransfer{s}"] = int(q) if q else None
+        row[f"intransfer_eta{s}"] = e.isoformat() if (q and e) else None
     h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
     r = _SESSION.post(f"{url}/rest/v1/inventory_planning",
                       headers=h, params={"on_conflict": "sku"}, json=[row], timeout=30)

@@ -10,7 +10,7 @@ DATA (đọc từ Supabase, không DuckDB/stock.json/Claude):
 LOGIC (giữ nguyên bản local):
 - History = tuần TRỌN; tuần hiện tại = cột forecast đầu (không dùng actual dở dang).
 - Forecast: Auto(YoY↔EWMA)/YoY(3 tuần)/TB trượt/Tuyến tính/EWMA/Holt-Winters(guard ≥104 tuần).
-- Tồn kho: FBA+Reserved bán ngay; In-transfer/AWD/Khác về sau ~1 tuần (arrive_wk); NCC theo ETA.
+- Tồn kho: FBA+Reserved bán ngay; In-transfer theo NGÀY từng lô; AWD về sau ~1 tuần (arrive_wk); NCC theo ETA.
 - Restock: Đặt trước = ngày hết hàng − lead time.
 """
 import datetime
@@ -134,26 +134,48 @@ with st.sidebar:
         sd = {}
     st.caption(("Sellerboard qua Supabase, " + str(sd.get("as_of", "?")) if sd
                 else "⏳ SKU chưa có trong snapshot tồn kho.")
-               + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer/AWD/Khác: về sau ~1 tuần · NCC: theo ETA.")
+               + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer: theo ngày lô · AWD: về sau ~1 tuần · NCC: theo ETA.")
     a, b = st.columns(2)
     fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
     reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
                               help="⚠️ full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
-    c, e = st.columns(2)
-    transfer = c.number_input("In-transfer", 0, value=int(sd.get("transfer", 0)), step=10, key=f"tr_{sku}")
-    awd      = e.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
     try:
         _pl = ds.load_plan(sku) if sku else {}
     except Exception:
         _pl = {}
-    g, l = st.columns(2)
-    other    = g.number_input("Khác", 0, value=int(sd.get("other", 0)), step=10, key=f"ot_{sku}",
-                              help="inbound/3PL/sản xuất (= inbound_awd từ Sellerboard)")
-    arrive_wk = l.number_input("Về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
-                               help="In-transfer/AWD/Khác vào kho sau mấy tuần")
-    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA riêng; nút ➕ thêm lô; tự lưu.
+
+    # In-transfer nhiều lô (tối đa 3): mỗi lô SL + NGÀY vào hàng (date). Lô 1 seed từ snapshot. Tự lưu.
+    st.markdown("**🚚 Lô In-transfer** (SL + ngày vào hàng mỗi lô)")
+    _itdb = _pl.get("intransfer", [])
+    _itkey = f"nit_{sku}"
+    if _itkey not in st.session_state:
+        st.session_state[_itkey] = max(1, len(_itdb))
+    n_it = min(3, max(1, st.session_state[_itkey]))
+    _def_it = datetime.date.today() + datetime.timedelta(days=7)
+    it_batches = []
+    for i in range(n_it):
+        if i < len(_itdb):
+            _q0 = int(_itdb[i]["qty"])
+            _e0 = datetime.date.fromisoformat(_itdb[i]["eta"]) if _itdb[i].get("eta") else _def_it
+        else:
+            _q0 = int(sd.get("transfer", 0)) if i == 0 else 0   # lô 1 seed từ snapshot Sellerboard
+            _e0 = _def_it
+        ic1, ic2 = st.columns(2)
+        _q = ic1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"itq_{sku}_{i}")
+        _e = ic2.date_input(f"Lô {i+1} — ngày vào", value=_e0, key=f"ite_{sku}_{i}")
+        it_batches.append((_q, _e))
+    if n_it < 3 and st.button("➕ Thêm lô In-transfer", key=f"addit_{sku}"):
+        st.session_state[_itkey] = n_it + 1; st.rerun()
+    transfer = sum(q for q, _ in it_batches if q)
+
+    c, e = st.columns(2)
+    awd       = c.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
+    arrive_wk = e.number_input("AWD về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
+                               help="AWD vào kho sau mấy tuần (mặc định 1).")
+
+    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA riêng; nút ➕ thêm lô.
     st.markdown("**📦 Lô đặt NCC** (SL + ETA mỗi lô)")
-    _bdb = _pl.get("batches", [])
+    _bdb = _pl.get("ncc", [])
     _nkey = f"npo_{sku}"
     if _nkey not in st.session_state:
         st.session_state[_nkey] = max(1, len(_bdb))
@@ -169,19 +191,27 @@ with st.sidebar:
         po_batches.append((_q, _e))
     if n_po < 3 and st.button("➕ Thêm lô", key=f"addpo_{sku}"):
         st.session_state[_nkey] = n_po + 1; st.rerun()
-    _ui_norm = [(int(q), e.isoformat()) for q, e in po_batches if q]
-    _db_norm = [(b["qty"], b.get("eta")) for b in _bdb]
-    if _ui_norm != _db_norm:
+
+    # tự lưu cả In-transfer + NCC khi đổi
+    _ui_ncc = [(int(q), e.isoformat()) for q, e in po_batches if q]
+    _db_ncc = [(b["qty"], b.get("eta")) for b in _bdb]
+    _ui_it = [(int(q), e.isoformat()) for q, e in it_batches if q]
+    _db_it = [(b["qty"], b.get("eta")) for b in _itdb]
+    if _ui_ncc != _db_ncc or _ui_it != _db_it:
         try:
-            ds.save_plan(sku, po_batches)
+            ds.save_plan(sku, po_batches, it_batches)
         except Exception as _ex:
-            st.warning(f"Chưa lưu được NCC: {_ex}")
+            st.warning(f"Chưa lưu được kế hoạch: {_ex}")
     _po_total = sum(q for q, _ in po_batches if q)
-    st.caption(f"Tổng đang đặt NCC: **{_po_total:,}u** · {sum(1 for q, _ in po_batches if q)} lô")
-    for i, (q, e) in enumerate(po_batches):
-        if q and e < datetime.date.today():
-            st.warning(f"⚠️ Lô {i+1} NCC: ETA ({e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
-    avail_now = fba+reserved+transfer+awd+other
+    st.caption(f"In-transfer: **{transfer:,}u** · {sum(1 for q,_ in it_batches if q)} lô  |  "
+               f"NCC: **{_po_total:,}u** · {sum(1 for q, _ in po_batches if q)} lô")
+    for i, (q, _e) in enumerate(it_batches):
+        if q and _e < datetime.date.today():
+            st.warning(f"⚠️ Lô {i+1} In-transfer: ngày vào ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng.")
+    for i, (q, _e) in enumerate(po_batches):
+        if q and _e < datetime.date.today():
+            st.warning(f"⚠️ Lô {i+1} NCC: ETA ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
+    avail_now = fba+reserved+transfer+awd
     st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
     if sd.get("velocity_sb"):
         _dl = sd.get("days_left_sb")
@@ -435,15 +465,18 @@ uday = pd.DataFrame([[f"{num(0,i)/DAYS:.1f}" for i in range(n_fut)]], index=["un
 st.dataframe(uday, width="stretch")
 
 # ── chiếu tương lai
-remain = {"FBA": float(fba), "Reserved": float(reserved), "In-transfer": 0.0, "AWD": 0.0, "Khác": 0.0,
+remain = {"FBA": float(fba), "Reserved": float(reserved), "In-transfer": 0.0, "AWD": 0.0,
           "NCC1": 0.0, "NCC2": 0.0, "NCC3": 0.0}
-incoming_soon = {"In-transfer": float(transfer), "AWD": float(awd), "Khác": float(other)}
-order = ["FBA", "Reserved", "In-transfer", "AWD", "Khác", "NCC1", "NCC2", "NCC3"]
+incoming_soon = {"AWD": float(awd)}   # AWD vào sau arrive_wk tuần; In-transfer theo ngày từng lô; Khác đã bỏ
+order = ["FBA", "Reserved", "In-transfer", "AWD", "NCC1", "NCC2", "NCC3"]
 proj = []; stockout = None
 for i, d in enumerate(fut_dates):
     tot = num(0, i); price = num(1, i); spd = num(2, i); note = str(fut_edit.iloc[3, i] or "")
     if i == int(arrive_wk):
         for nm, q in incoming_soon.items(): remain[nm] += q
+    for (_bq, _be) in it_batches:                   # mỗi lô In-transfer về ở tuần chứa NGÀY của nó (gộp 1 layer)
+        if _bq and d.date() <= _be < (d+pd.Timedelta(days=DAYS)).date():
+            remain["In-transfer"] += _bq
     for _bi, (_bq, _be) in enumerate(po_batches):   # mỗi lô NCC về ở tuần chứa ETA của nó
         if _bq and d.date() <= _be < (d+pd.Timedelta(days=DAYS)).date():
             remain[f"NCC{_bi+1}"] += _bq
@@ -530,10 +563,10 @@ def gv_method(rec, where, wk): return fval(method_implied.get(wk), "int")
 
 rows = [("Tổng tồn còn lại", gv_rem, "int", "stock")]
 active = [nm for nm, q in [("FBA", fba), ("Reserved", reserved), ("In-transfer", transfer),
-                           ("AWD", awd), ("Khác", other)] if q > 0]
+                           ("AWD", awd)] if q > 0]
 active += [f"NCC{i+1}" for i, (q, _) in enumerate(po_batches) if q]
 if stock_mode.startswith("Chi tiết"):
-    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD", "Khác": "Khác",
+    nmp = {"FBA": "FBA", "Reserved": "Reserved", "In-transfer": "In-transfer", "AWD": "AWD",
            "NCC1": "NCC lô 1", "NCC2": "NCC lô 2", "NCC3": "NCC lô 3"}
     for nm in order:
         if nm in active: rows.append(("  • "+nmp[nm], gv_layer(nm), "int", "stock"))
@@ -620,7 +653,7 @@ with _lc4.popover("❓ Giải thích", width="stretch"):
         "- **Reorder (ngày)** = ngày **phải đặt hàng trước** = ngày hết hàng − lead_time "
         "(đặt muộn hơn thì lô mới về không kịp).\n"
         "- **Out of stock (ngày)** = ngày **dự kiến hết hàng** (tồn chiếu về 0 theo số bán forecast, đã tính lô đang về).\n\n"
-        "*Tồn trên chart = tồn ĐẦU tuần (trước khi trừ bán tuần đó); trừ dần FBA→Reserved→In-transfer→AWD→Khác→NCC.*"
+        "*Tồn trên chart = tồn ĐẦU tuần (trước khi trừ bán tuần đó); trừ dần FBA→Reserved→In-transfer→AWD→NCC.*"
     )
 px = hist["wk"]; fx = proj_df["wk"]
 _allx = list(px)+list(fx); _tv = _allx[::2]

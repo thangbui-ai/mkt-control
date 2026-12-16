@@ -164,8 +164,11 @@ with st.sidebar:
         _q = ic1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"itq_{sku}_{i}")
         _e = ic2.date_input(f"Lô {i+1} — ngày vào", value=_e0, key=f"ite_{sku}_{i}")
         it_batches.append((_q, _e))
-    if n_it < 3 and st.button("➕ Thêm lô In-transfer", key=f"addit_{sku}"):
+    _itb1, _itb2 = st.columns(2)
+    if n_it < 3 and _itb1.button("➕ Thêm lô", key=f"addit_{sku}"):
         st.session_state[_itkey] = n_it + 1; st.rerun()
+    if n_it > 1 and _itb2.button("➖ Bớt lô", key=f"delit_{sku}"):
+        st.session_state[_itkey] = n_it - 1; st.rerun()
     transfer = sum(q for q, _ in it_batches if q)
 
     c, e = st.columns(2)
@@ -189,8 +192,11 @@ with st.sidebar:
         _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
         _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
         po_batches.append((_q, _e))
-    if n_po < 3 and st.button("➕ Thêm lô", key=f"addpo_{sku}"):
+    _pob1, _pob2 = st.columns(2)
+    if n_po < 3 and _pob1.button("➕ Thêm lô", key=f"addpo_{sku}"):
         st.session_state[_nkey] = n_po + 1; st.rerun()
+    if n_po > 1 and _pob2.button("➖ Bớt lô", key=f"delpo_{sku}"):
+        st.session_state[_nkey] = n_po - 1; st.rerun()
 
     # tự lưu cả In-transfer + NCC khi đổi
     _ui_ncc = [(int(q), e.isoformat()) for q, e in po_batches if q]

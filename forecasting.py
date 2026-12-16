@@ -45,8 +45,8 @@ FC_NOTES = {
         "(root chính đã gán + trọng số cho SKU). Gộp các root (Σ trọng số × purchases/tháng) → khuôn mùa vụ; "
         "`forecast = run-rate × seasonal[tháng đích] / seasonal[tháng này]`. "
         "Hợp cho hàng mới chưa có năm ngoái nhưng biết root bán chính (nhiều năm root → khuôn mượt hơn). "
-        "⚠️ Cần nạp số purchases ở lưới '📊 Dữ liệu root purchases' đầu trang + gán root cho SKU; "
-        "chưa gán → lùi WMA 3 tuần.",
+        "⚠️ Nhập số purchases ở '📊 KHO root purchases' (đầu trang) + **pick root** cho SKU ở lưới dưới; "
+        "chưa pick → lùi WMA 3 tuần.",
 }
 
 

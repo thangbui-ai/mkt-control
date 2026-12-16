@@ -75,10 +75,11 @@ st.title("📦 Demand & Restock Planner")
 # ── Lưới root purchases (kho dùng CHUNG) — đầu trang, mặc định đóng ──────────
 # Dòng = root × năm · cột = 12 tháng (số đơn/tháng). Dán cả khối từ Excel (Ctrl+V).
 # Dùng cho method "Root purchases (DataDive)": gộp root chính của SKU → khuôn mùa vụ.
-with st.expander("📊 Dữ liệu root purchases (paste từ Excel · kho dùng chung)", expanded=False):
-    st.caption("Dòng = **root × năm**, cột = **12 tháng** (số đơn/tháng). "
+with st.expander("📊 KHO root purchases (nhập/sửa data gốc · dùng chung mọi SKU)", expanded=False):
+    st.caption("Kho dữ liệu gốc. Dòng = **root × năm**, cột = **12 tháng** (số đơn/tháng). "
                "Dán cả khối từ Excel: chọn ô góc trái rồi **Ctrl+V**. "
-               "Thêm root/năm mới = gõ vào dòng trống cuối bảng. Xong bấm **💾 Lưu**.")
+               "Thêm root/năm mới = gõ vào dòng trống cuối bảng. Xong bấm **💾 Lưu kho**. "
+               "→ Mỗi SKU **pick** root ở lưới dưới (khi chọn phương pháp *Root purchases*).")
     _rd_ok = True
     try:
         _rd_all = load_root_demand()
@@ -257,41 +258,7 @@ with st.sidebar:
             else:
                 st.warning("Report rỗng.")
 
-    # ── Root purchases: chọn root chính (+trọng số) của SKU từ kho dùng chung ──
-    if method.startswith("Root"):
-        try:
-            _rd_all_s = load_root_demand()
-            _cur_sr = load_sku_roots(sku)
-        except Exception as _e:
-            _rd_all_s, _cur_sr = [], []
-            st.warning(f"⚠️ Chưa đọc được root (Supabase chậm?) → tạm WMA. Lỗi: {_e}")
-        _root_names = sorted({d["root"] for d in _rd_all_s})
-        if not _root_names:
-            st.warning("Kho root trống → nạp ở lưới '📊 Dữ liệu root purchases' đầu trang.")
-        else:
-            _cur_names = [c["root"] for c in _cur_sr if c["root"] in _root_names]
-            _cur_w = {c["root"]: float(c.get("weight", 1) or 1) for c in _cur_sr}
-            sel_roots = st.multiselect("Root chính của SKU này", _root_names, default=_cur_names,
-                                       help="Các root sản phẩm ra đơn chính. Gộp theo trọng số → khuôn mùa vụ.")
-            items = []
-            for _rt in sel_roots:
-                _w = st.number_input(f"Trọng số · {_rt}", 0.0, value=float(_cur_w.get(_rt, 1.0)),
-                                     step=0.5, key=f"rw_{sku}_{_rt}",
-                                     help="Đóng góp đơn tương đối của root này (mặc định 1).")
-                items.append({"root": _rt, "weight": _w})
-            if sel_roots:
-                _months_r, _vals_r = ds.combine_root_series(_rd_all_s, {it["root"]: it["weight"] for it in items})
-                if _months_r:
-                    market_seas = seasonal_factors(_months_r, _vals_r)
-                    st.caption(f"Dùng **{len(sel_roots)} root** · {len(_months_r)} tháng (gộp trọng số)")
-                else:
-                    st.warning("Các root đã chọn chưa có số purchases trong kho.")
-            if st.button("💾 Gán root cho SKU", key=f"save_roots_{sku}"):
-                try:
-                    ds.save_sku_roots(sku, items); load_sku_roots.clear()
-                    st.success("✓ đã gán root cho SKU")
-                except Exception as _e:
-                    st.error(f"Lưu lỗi: {_e}")
+    # (method Root: pick root + trọng số chuyển xuống "lưới hiện tại" ở trang chính — trực quan hơn)
 
     growth = st.number_input("Điều chỉnh %/tuần (overlay)", -100.0, 500.0, 0.0, step=5.0)
     fut_price_in = st.number_input("Giá BQ tương lai ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
@@ -342,6 +309,59 @@ if not sd:
     st.warning("⏳ **SKU này chưa có trong snapshot tồn kho** (ads.sellerboard_stock). "
                "Có thể là SKU mới / ngừng bán / chưa sync đợt gần nhất. "
                "Số bán & forecast bên dưới vẫn đúng; phần tồn kho/restock đang tạm để 0.")
+
+# ── ② Lưới root HIỆN TẠI (chỉ khi method = Root): pick root → hiện data (chỉ xem) → feed forecast ──
+# Data gốc nhập ở KHO (expander đầu trang); đây chỉ hiện các root đã PICK cho SKU này + trọng số (sửa được).
+# market_seas đã khởi tạo ở sidebar (None + set cho Market/Đối thủ); Root dời pick xuống đây nên set tại chỗ.
+if method.startswith("Root"):
+    st.markdown("### 🌱 Root purchases cho SKU này")
+    try:
+        _rd_all = load_root_demand()
+        _cur_sr = load_sku_roots(sku)
+    except Exception as _e:
+        _rd_all, _cur_sr = [], []
+        st.warning(f"⚠️ Chưa đọc được kho root (Supabase chậm?) → forecast tạm dùng WMA. Lỗi: {_e}")
+    _root_names = sorted({d["root"] for d in _rd_all})
+    if not _root_names:
+        st.info("Kho root đang trống → mở **📊 KHO root purchases** ở đầu trang để nhập data gốc.")
+    else:
+        _cur_names = [c["root"] for c in _cur_sr if c["root"] in _root_names]
+        _cur_w = {c["root"]: float(c.get("weight", 1) or 1) for c in _cur_sr}
+        sel_roots = st.multiselect("Pick root (ra đơn chính của SKU này)", _root_names, default=_cur_names,
+                                   help="Chọn các root → data của chúng hiện ở lưới dưới + feed forecast.")
+        if not sel_roots:
+            st.info("Chưa pick root nào → forecast tạm dùng WMA 3 tuần cuốn chiếu.")
+        else:
+            weights = {}
+            _wc = st.columns(min(len(sel_roots), 4))
+            for _i, _rt in enumerate(sel_roots):
+                weights[_rt] = _wc[_i % len(_wc)].number_input(
+                    f"Trọng số · {_rt}", 0.0, value=float(_cur_w.get(_rt, 1.0)), step=0.5,
+                    key=f"rw_{sku}_{_rt}", help="Đóng góp đơn tương đối của root (mặc định 1).")
+            _grid = {}
+            for d in _rd_all:
+                if d["root"] in sel_roots:
+                    _grid.setdefault((d["root"], int(d["year"])), {})[f"{int(d['month']):02d}"] = d.get("purchases")
+            _rows = [{"Root": rt, "Năm": yr, **{mc: _grid[(rt, yr)].get(mc) for mc in MONTH_COLS}}
+                     for (rt, yr) in sorted(_grid.keys())]
+            if _rows:
+                st.dataframe(pd.DataFrame(_rows, columns=["Root", "Năm"] + MONTH_COLS),
+                             width="stretch", hide_index=True,
+                             column_config={"Năm": st.column_config.NumberColumn("Năm", format="%d"),
+                                            **{mc: st.column_config.NumberColumn(mc, format="%d") for mc in MONTH_COLS}})
+                st.caption("Lưới chỉ xem — sửa số purchases thì vào **📊 KHO root purchases** đầu trang.")
+            if st.button("💾 Lưu pick + trọng số cho SKU", key=f"save_roots_{sku}"):
+                try:
+                    ds.save_sku_roots(sku, [{"root": rt, "weight": w} for rt, w in weights.items()])
+                    load_sku_roots.clear(); st.success("✓ đã lưu pick + trọng số")
+                except Exception as _e:
+                    st.error(f"Lưu lỗi: {_e}")
+            _months_r, _vals_r = ds.combine_root_series(_rd_all, weights)
+            if _months_r:
+                market_seas = seasonal_factors(_months_r, _vals_r)
+                st.caption(f"✅ Forecast theo **{len(sel_roots)} root** · {len(_months_r)} tháng (gộp trọng số).")
+            else:
+                st.warning("Các root đã pick chưa có số purchases trong kho → forecast tạm WMA.")
 
 def tail_mean(col, src=comp):
     s = src[col].dropna().tail(4); return float(s.mean()) if len(s) else 0.0

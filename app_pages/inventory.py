@@ -72,6 +72,23 @@ def yoy_map(full, col):
 # ─────────────────────────── UI ─────────────────────────────────────────────
 st.title("📦 Demand & Restock Planner")
 
+# ── CSS nén mật độ sidebar: giảm gap/padding, nhỏ label+input, ẩn nút −/+ để ô hẹp (nhét 3 cột) ──
+st.markdown("""
+<style>
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.28rem;}
+section[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p{font-size:.72rem;margin-bottom:.05rem;line-height:1.1;}
+section[data-testid="stSidebar"] input{padding:.12rem .35rem !important;font-size:.8rem;}
+section[data-testid="stSidebar"] [data-testid="stNumberInputStepUp"],
+section[data-testid="stSidebar"] [data-testid="stNumberInputStepDown"]{display:none;}
+section[data-testid="stSidebar"] [data-testid="stHorizontalBlock"]{gap:.3rem;}
+section[data-testid="stSidebar"] hr{margin:.35rem 0;}
+section[data-testid="stSidebar"] .stButton button{padding:.08rem .5rem;font-size:.78rem;min-height:0;}
+section[data-testid="stSidebar"] [data-testid="stExpander"] summary{padding:.25rem .55rem;font-size:.85rem;}
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p{font-size:.68rem;line-height:1.15;}
+section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p{margin-bottom:.1rem;}
+</style>
+""", unsafe_allow_html=True)
+
 # ── KHO root purchases (data CHUNG, không dính SKU) → POPUP (st.dialog) ──────
 # Dòng = root × năm · cột = 12 tháng. Dán cả khối từ Excel (Ctrl+V). Dùng cho method Root.
 @st.dialog("📊 KHO root purchases — data chung", width="large")
@@ -141,10 +158,14 @@ with st.sidebar:
         st.caption(("Sellerboard qua Supabase, " + str(sd.get("as_of", "?")) if sd
                     else "⏳ SKU chưa có trong snapshot tồn kho.")
                    + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer: theo ngày lô · AWD: về sau ~1 tuần · NCC: theo ETA.")
-        a, b = st.columns(2)
+        a, b, cc = st.columns(3)
         fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
         reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
-                                  help="⚠️ full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
+                                  help="⚠️ full reserved (gồm hàng khách đã đặt).")
+        awd      = cc.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
+        aw1, _awx = st.columns([1, 2])
+        arrive_wk = aw1.number_input("AWD sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
+                                     help="AWD vào kho sau mấy tuần (mặc định 1).")
         try:
             _pl = ds.load_plan(sku) if sku else {}
         except Exception:
@@ -177,11 +198,6 @@ with st.sidebar:
             st.session_state[_itkey] = n_it - 1; st.rerun()
         transfer = sum(q for q, _ in it_batches if q)
 
-        c, e = st.columns(2)
-        awd       = c.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
-        arrive_wk = e.number_input("AWD về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
-                                   help="AWD vào kho sau mấy tuần (mặc định 1).")
-
         # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA + cờ "dự kiến (chưa đặt)"; nút ➕ thêm lô.
         st.markdown("**📦 Lô đặt NCC** (SL + ETA + dự kiến mỗi lô)")
         _bdb = _pl.get("ncc", [])
@@ -195,11 +211,11 @@ with st.sidebar:
             _e0 = (datetime.date.fromisoformat(_bdb[i]["eta"])
                    if (i < len(_bdb) and _bdb[i].get("eta")) else datetime.date(2027, 1, 15))
             _p0 = bool(_bdb[i].get("planned")) if i < len(_bdb) else False
-            pc1, pc2 = st.columns(2)
-            _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
-            _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
-            _p = st.checkbox(f"Lô {i+1}: dự kiến (chưa đặt)", value=_p0, key=f"pop_{sku}_{i}",
-                             help="Tick = lô mới DỰ TÍNH đặt, chưa đặt thật — vẫn tính vào chiếu tồn dự kiến.")
+            pc1, pc2, pc3 = st.columns([1.1, 1.3, 1], vertical_alignment="bottom")
+            _q = pc1.number_input(f"Lô {i+1} SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
+            _e = pc2.date_input(f"Lô {i+1} ETA", value=_e0, key=f"poe_{sku}_{i}")
+            _p = pc3.checkbox("dự kiến", value=_p0, key=f"pop_{sku}_{i}",
+                              help="Tick = lô DỰ TÍNH đặt, chưa đặt thật — vẫn tính vào chiếu tồn dự kiến.")
             po_batches.append((_q, _e, _p))
         _pob1, _pob2 = st.columns(2)
         if n_po < 3 and _pob1.button("➕ Thêm lô", key=f"addpo_{sku}"):
@@ -307,9 +323,10 @@ with st.sidebar:
 
     # (method Root: pick root + trọng số chuyển xuống "lưới hiện tại" ở trang chính — trực quan hơn)
 
-    growth = st.number_input("Điều chỉnh %/tuần (overlay)", -100.0, 500.0, 0.0, step=5.0)
-    fut_price_in = st.number_input("Giá BQ tương lai ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
-    fut_tacos = st.number_input("TACoS giả định %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
+    _fc1, _fc2, _fc3 = st.columns(3)
+    growth = _fc1.number_input("Δ %/tuần", -100.0, 500.0, 0.0, step=5.0, help="overlay tăng/giảm mỗi tuần")
+    fut_price_in = _fc2.number_input("Giá BQ ($)", 0.0, value=0.0, step=0.5, help="0 = TB 4 tuần gần")
+    fut_tacos = _fc3.number_input("TACoS %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
     show_insample = st.checkbox("Hiện 'Dự báo (in-sample)'", value=True,
                                 help="Đường/dòng mà phương pháp 'dự' cho quá khứ — để so với bán thực. Tắt nếu rối.")
     with st.expander("🔁 Restock — khi nào đặt, đặt bao nhiêu", expanded=False):
@@ -329,12 +346,14 @@ with st.sidebar:
             except Exception:
                 _saved_lt = None
         _lt_def = int(_saved_lt) if _saved_lt is not None else 45
-        r1, r2 = st.columns(2)
-        lead_time = r1.number_input("Lead time (ngày)", 0, value=_lt_def, step=5, key=f"lt_{sku}")
-        target_cover = r2.number_input("Target cover (ngày)", 0, value=60, step=5)
-        buffer_days = st.number_input("Buffer / Safety (ngày)", 0, value=14, step=5,
-                                      help="Số ngày hàng dự phòng — đệm phòng bán nhanh hơn / lô về trễ. "
-                                           "Safety = buffer × velocity; Reorder = lead_time × velocity + Safety.")
+        r1, r2, r3 = st.columns(3)
+        lead_time = r1.number_input("Lead (ngày)", 0, value=_lt_def, step=5, key=f"lt_{sku}",
+                                    help="Ngày từ lúc đặt tới khi vào bán được.")
+        target_cover = r2.number_input("Target (ngày)", 0, value=60, step=5,
+                                       help="Muốn luôn đủ hàng bán bao nhiêu ngày.")
+        buffer_days = r3.number_input("Buffer (ngày)", 0, value=14, step=5,
+                                      help="Hàng dự phòng — đệm bán nhanh/lô về trễ. "
+                                           "Safety = buffer × velocity; Reorder = lead × velocity + Safety.")
         if _style:
             st.caption(f"⏱ Lead time theo **style: {_style}** (dùng chung mọi SKU cùng style).")
             if lead_time != _lt_def and st.button(f"💾 Lưu lead time {int(lead_time)}d cho style này",

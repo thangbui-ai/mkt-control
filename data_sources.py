@@ -98,7 +98,7 @@ def load_product(sku):
     r = _SESSION.get(f"{url}/rest/v1/multi_channel_products",
                      headers=_sb_headers(),
                      params={"sku": f"eq.{sku}",
-                             "select": "asin,product_name,product_line,brand,summarized_product_status",
+                             "select": "asin,product_name,product_line,product_style_mkt,brand,summarized_product_status",
                              "limit": 1},
                      timeout=30)
     r.raise_for_status()
@@ -107,8 +107,35 @@ def load_product(sku):
         return {}
     d = rows[0]
     return {"asin": d.get("asin"), "product_name": d.get("product_name"),
-            "product_line": d.get("product_line"), "brand": d.get("brand"),
-            "status": d.get("summarized_product_status")}
+            "product_line": d.get("product_line"), "style": d.get("product_style_mkt"),
+            "brand": d.get("brand"), "status": d.get("summarized_product_status")}
+
+
+# ─────────────────────────── Lead time theo product style ──────────────────
+def load_style_lead_time(style):
+    """Lead time (ngày) đã lưu cho 1 product_style_mkt → int, hoặc None nếu chưa có."""
+    if not style:
+        return None
+    url, _ = _sb_base()
+    r = _SESSION.get(f"{url}/rest/v1/style_lead_time", headers=_sb_headers(),
+                     params={"style": f"eq.{style}", "select": "lead_time", "limit": 1}, timeout=30)
+    r.raise_for_status()
+    rows = r.json() or []
+    return int(rows[0]["lead_time"]) if rows else None
+
+
+def save_style_lead_time(style, lead_time):
+    """Upsert lead time cho 1 style (dùng chung mọi SKU cùng style)."""
+    if not style:
+        return False
+    url, _ = _sb_base()
+    body = [{"style": style, "lead_time": int(lead_time),
+             "updated_at": datetime.datetime.utcnow().isoformat() + "Z"}]
+    h = dict(_sb_headers()); h["Prefer"] = "resolution=merge-duplicates"
+    r = _SESSION.post(f"{url}/rest/v1/style_lead_time", headers=h,
+                      params={"on_conflict": "style"}, json=body, timeout=30)
+    r.raise_for_status()
+    return True
 
 
 # ─────────────────────────── NCC/ETA (Supabase table) ──────────────────────

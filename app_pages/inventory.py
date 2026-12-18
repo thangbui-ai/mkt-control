@@ -72,10 +72,10 @@ def yoy_map(full, col):
 # ─────────────────────────── UI ─────────────────────────────────────────────
 st.title("📦 Demand & Restock Planner")
 
-# ── Lưới root purchases (kho dùng CHUNG) — đầu trang, mặc định đóng ──────────
-# Dòng = root × năm · cột = 12 tháng (số đơn/tháng). Dán cả khối từ Excel (Ctrl+V).
-# Dùng cho method "Root purchases (DataDive)": gộp root chính của SKU → khuôn mùa vụ.
-with st.expander("📊 KHO root purchases (nhập/sửa data gốc · dùng chung mọi SKU)", expanded=False):
+# ── KHO root purchases (data CHUNG, không dính SKU) → POPUP (st.dialog) ──────
+# Dòng = root × năm · cột = 12 tháng. Dán cả khối từ Excel (Ctrl+V). Dùng cho method Root.
+@st.dialog("📊 KHO root purchases — data chung", width="large")
+def _kho_root_dialog():
     st.caption("Kho dữ liệu gốc. Dòng = **root × năm**, cột = **12 tháng** (số đơn/tháng). "
                "Dán cả khối từ Excel: chọn ô góc trái rồi **Ctrl+V**. "
                "Thêm root/năm mới = gõ vào dòng trống cuối bảng. Xong bấm **💾 Lưu kho**. "
@@ -121,115 +121,121 @@ with st.expander("📊 KHO root purchases (nhập/sửa data gốc · dùng chun
         except Exception as _e:
             st.error(f"Lưu lỗi: {_e}")
 
+
+if st.button("📊 Kho root purchases (data chung)", key="open_kho_root",
+             help="Kho số đơn theo root — dùng chung mọi SKU, không dính SKU đang xem. Cho method Root."):
+    _kho_root_dialog()
+
 with st.sidebar:
     st.header("Cấu hình")
     sku = st.text_input("SKU", value="XB-LZXO-ZRDE").strip()
     n_hist = st.slider("Số TUẦN quá khứ hiển thị", 4, 40, 12)
     n_fut  = st.slider("Số TUẦN dự phóng", 2, 26, 12)
 
-    st.divider(); st.header("Inventory Planner")
     try:
         sd = load_stock_all().get(sku, {}) if sku else {}
     except Exception:
         sd = {}
-    st.caption(("Sellerboard qua Supabase, " + str(sd.get("as_of", "?")) if sd
-                else "⏳ SKU chưa có trong snapshot tồn kho.")
-               + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer: theo ngày lô · AWD: về sau ~1 tuần · NCC: theo ETA.")
-    a, b = st.columns(2)
-    fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
-    reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
-                              help="⚠️ full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
-    try:
-        _pl = ds.load_plan(sku) if sku else {}
-    except Exception:
-        _pl = {}
-
-    # In-transfer nhiều lô (tối đa 3): mỗi lô SL + NGÀY vào hàng (date). Lô 1 seed từ snapshot. Tự lưu.
-    st.markdown("**🚚 Lô In-transfer** (SL + ngày vào hàng mỗi lô)")
-    _itdb = _pl.get("intransfer", [])
-    _itkey = f"nit_{sku}"
-    if _itkey not in st.session_state:
-        st.session_state[_itkey] = max(1, len(_itdb))
-    n_it = min(3, max(1, st.session_state[_itkey]))
-    _def_it = datetime.date.today() + datetime.timedelta(days=7)
-    it_batches = []
-    for i in range(n_it):
-        if i < len(_itdb):
-            _q0 = int(_itdb[i]["qty"])
-            _e0 = datetime.date.fromisoformat(_itdb[i]["eta"]) if _itdb[i].get("eta") else _def_it
-        else:
-            _q0 = int(sd.get("transfer", 0)) if i == 0 else 0   # lô 1 seed từ snapshot Sellerboard
-            _e0 = _def_it
-        ic1, ic2 = st.columns(2)
-        _q = ic1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"itq_{sku}_{i}")
-        _e = ic2.date_input(f"Lô {i+1} — ngày vào", value=_e0, key=f"ite_{sku}_{i}")
-        it_batches.append((_q, _e))
-    _itb1, _itb2 = st.columns(2)
-    if n_it < 3 and _itb1.button("➕ Thêm lô", key=f"addit_{sku}"):
-        st.session_state[_itkey] = n_it + 1; st.rerun()
-    if n_it > 1 and _itb2.button("➖ Bớt lô", key=f"delit_{sku}"):
-        st.session_state[_itkey] = n_it - 1; st.rerun()
-    transfer = sum(q for q, _ in it_batches if q)
-
-    c, e = st.columns(2)
-    awd       = c.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
-    arrive_wk = e.number_input("AWD về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
-                               help="AWD vào kho sau mấy tuần (mặc định 1).")
-
-    # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA + cờ "dự kiến (chưa đặt)"; nút ➕ thêm lô.
-    st.markdown("**📦 Lô đặt NCC** (SL + ETA + dự kiến mỗi lô)")
-    _bdb = _pl.get("ncc", [])
-    _nkey = f"npo_{sku}"
-    if _nkey not in st.session_state:
-        st.session_state[_nkey] = max(1, len(_bdb))
-    n_po = min(3, max(1, st.session_state[_nkey]))
-    po_batches = []
-    for i in range(n_po):
-        _q0 = int(_bdb[i]["qty"]) if i < len(_bdb) else 0
-        _e0 = (datetime.date.fromisoformat(_bdb[i]["eta"])
-               if (i < len(_bdb) and _bdb[i].get("eta")) else datetime.date(2027, 1, 15))
-        _p0 = bool(_bdb[i].get("planned")) if i < len(_bdb) else False
-        pc1, pc2 = st.columns(2)
-        _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
-        _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
-        _p = st.checkbox(f"Lô {i+1}: dự kiến (chưa đặt)", value=_p0, key=f"pop_{sku}_{i}",
-                         help="Tick = lô mới DỰ TÍNH đặt, chưa đặt thật — vẫn tính vào chiếu tồn dự kiến.")
-        po_batches.append((_q, _e, _p))
-    _pob1, _pob2 = st.columns(2)
-    if n_po < 3 and _pob1.button("➕ Thêm lô", key=f"addpo_{sku}"):
-        st.session_state[_nkey] = n_po + 1; st.rerun()
-    if n_po > 1 and _pob2.button("➖ Bớt lô", key=f"delpo_{sku}"):
-        st.session_state[_nkey] = n_po - 1; st.rerun()
-
-    # tự lưu cả In-transfer + NCC khi đổi
-    _ui_ncc = [(int(q), e.isoformat(), bool(p)) for q, e, p in po_batches if q]
-    _db_ncc = [(b["qty"], b.get("eta"), bool(b.get("planned"))) for b in _bdb]
-    _ui_it = [(int(q), e.isoformat()) for q, e in it_batches if q]
-    _db_it = [(b["qty"], b.get("eta")) for b in _itdb]
-    if _ui_ncc != _db_ncc or _ui_it != _db_it:
+    with st.expander("📦 Tồn kho & lô" + (f" · bán ngay {sd.get('fba',0)+sd.get('reserved',0):,}" if sd else ""),
+                     expanded=False):
+        st.caption(("Sellerboard qua Supabase, " + str(sd.get("as_of", "?")) if sd
+                    else "⏳ SKU chưa có trong snapshot tồn kho.")
+                   + " · tự cập nhật hằng ngày · FBA+Reserved: bán ngay · In-transfer: theo ngày lô · AWD: về sau ~1 tuần · NCC: theo ETA.")
+        a, b = st.columns(2)
+        fba      = a.number_input("FBA", 0, value=int(sd.get("fba", 0)), step=10, key=f"fba_{sku}")
+        reserved = b.number_input("Reserved", 0, value=int(sd.get("reserved", 0)), step=10, key=f"res_{sku}",
+                                  help="⚠️ full reserved (gồm hàng khách đã đặt) — sửa tay nếu cần.")
         try:
-            ds.save_plan(sku, po_batches, it_batches)
-        except Exception as _ex:
-            st.warning(f"Chưa lưu được kế hoạch: {_ex}")
-    _po_ordered = sum(q for q, _e, p in po_batches if q and not p)
-    _po_planned = sum(q for q, _e, p in po_batches if q and p)
-    st.caption(f"In-transfer: **{transfer:,}u** · {sum(1 for q,_ in it_batches if q)} lô  |  "
-               f"NCC: **{_po_ordered:,}u** đã đặt"
-               + (f" + **{_po_planned:,}u** dự kiến" if _po_planned else ""))
-    for i, (q, _e) in enumerate(it_batches):
-        if q and _e < datetime.date.today():
-            st.warning(f"⚠️ Lô {i+1} In-transfer: ngày vào ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng.")
-    for i, (q, _e, p) in enumerate(po_batches):
-        if q and not p and _e < datetime.date.today():
-            st.warning(f"⚠️ Lô {i+1} NCC: ETA ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
-    avail_now = fba+reserved+transfer+awd
-    st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
-    if sd.get("velocity_sb"):
-        _dl = sd.get("days_left_sb")
-        st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày"
-                   + (f" · còn ~{int(_dl)} ngày tồn (Sellerboard ước tính)" if _dl else ""))
-    if sd and fba+reserved == 0:
-        st.warning("Bán-được-ngay (FBA+Reserved) = 0 → cháy hàng, chờ lô đang về.")
+            _pl = ds.load_plan(sku) if sku else {}
+        except Exception:
+            _pl = {}
+
+        # In-transfer nhiều lô (tối đa 3): mỗi lô SL + NGÀY vào hàng (date). Lô 1 seed từ snapshot. Tự lưu.
+        st.markdown("**🚚 Lô In-transfer** (SL + ngày vào hàng mỗi lô)")
+        _itdb = _pl.get("intransfer", [])
+        _itkey = f"nit_{sku}"
+        if _itkey not in st.session_state:
+            st.session_state[_itkey] = max(1, len(_itdb))
+        n_it = min(3, max(1, st.session_state[_itkey]))
+        _def_it = datetime.date.today() + datetime.timedelta(days=7)
+        it_batches = []
+        for i in range(n_it):
+            if i < len(_itdb):
+                _q0 = int(_itdb[i]["qty"])
+                _e0 = datetime.date.fromisoformat(_itdb[i]["eta"]) if _itdb[i].get("eta") else _def_it
+            else:
+                _q0 = int(sd.get("transfer", 0)) if i == 0 else 0   # lô 1 seed từ snapshot Sellerboard
+                _e0 = _def_it
+            ic1, ic2 = st.columns(2)
+            _q = ic1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"itq_{sku}_{i}")
+            _e = ic2.date_input(f"Lô {i+1} — ngày vào", value=_e0, key=f"ite_{sku}_{i}")
+            it_batches.append((_q, _e))
+        _itb1, _itb2 = st.columns(2)
+        if n_it < 3 and _itb1.button("➕ Thêm lô", key=f"addit_{sku}"):
+            st.session_state[_itkey] = n_it + 1; st.rerun()
+        if n_it > 1 and _itb2.button("➖ Bớt lô", key=f"delit_{sku}"):
+            st.session_state[_itkey] = n_it - 1; st.rerun()
+        transfer = sum(q for q, _ in it_batches if q)
+
+        c, e = st.columns(2)
+        awd       = c.number_input("AWD", 0, value=int(sd.get("awd", 0)), step=10, key=f"awd_{sku}")
+        arrive_wk = e.number_input("AWD về sau (tuần)", 0, value=1, step=1, key=f"arr_{sku}",
+                                   help="AWD vào kho sau mấy tuần (mặc định 1).")
+
+        # NCC nhiều lô (tối đa 3): mỗi lô SL + ETA + cờ "dự kiến (chưa đặt)"; nút ➕ thêm lô.
+        st.markdown("**📦 Lô đặt NCC** (SL + ETA + dự kiến mỗi lô)")
+        _bdb = _pl.get("ncc", [])
+        _nkey = f"npo_{sku}"
+        if _nkey not in st.session_state:
+            st.session_state[_nkey] = max(1, len(_bdb))
+        n_po = min(3, max(1, st.session_state[_nkey]))
+        po_batches = []
+        for i in range(n_po):
+            _q0 = int(_bdb[i]["qty"]) if i < len(_bdb) else 0
+            _e0 = (datetime.date.fromisoformat(_bdb[i]["eta"])
+                   if (i < len(_bdb) and _bdb[i].get("eta")) else datetime.date(2027, 1, 15))
+            _p0 = bool(_bdb[i].get("planned")) if i < len(_bdb) else False
+            pc1, pc2 = st.columns(2)
+            _q = pc1.number_input(f"Lô {i+1} — SL", 0, value=_q0, step=50, key=f"poq_{sku}_{i}")
+            _e = pc2.date_input(f"Lô {i+1} — ETA", value=_e0, key=f"poe_{sku}_{i}")
+            _p = st.checkbox(f"Lô {i+1}: dự kiến (chưa đặt)", value=_p0, key=f"pop_{sku}_{i}",
+                             help="Tick = lô mới DỰ TÍNH đặt, chưa đặt thật — vẫn tính vào chiếu tồn dự kiến.")
+            po_batches.append((_q, _e, _p))
+        _pob1, _pob2 = st.columns(2)
+        if n_po < 3 and _pob1.button("➕ Thêm lô", key=f"addpo_{sku}"):
+            st.session_state[_nkey] = n_po + 1; st.rerun()
+        if n_po > 1 and _pob2.button("➖ Bớt lô", key=f"delpo_{sku}"):
+            st.session_state[_nkey] = n_po - 1; st.rerun()
+
+        # tự lưu cả In-transfer + NCC khi đổi
+        _ui_ncc = [(int(q), e.isoformat(), bool(p)) for q, e, p in po_batches if q]
+        _db_ncc = [(b["qty"], b.get("eta"), bool(b.get("planned"))) for b in _bdb]
+        _ui_it = [(int(q), e.isoformat()) for q, e in it_batches if q]
+        _db_it = [(b["qty"], b.get("eta")) for b in _itdb]
+        if _ui_ncc != _db_ncc or _ui_it != _db_it:
+            try:
+                ds.save_plan(sku, po_batches, it_batches)
+            except Exception as _ex:
+                st.warning(f"Chưa lưu được kế hoạch: {_ex}")
+        _po_ordered = sum(q for q, _e, p in po_batches if q and not p)
+        _po_planned = sum(q for q, _e, p in po_batches if q and p)
+        st.caption(f"In-transfer: **{transfer:,}u** · {sum(1 for q,_ in it_batches if q)} lô  |  "
+                   f"NCC: **{_po_ordered:,}u** đã đặt"
+                   + (f" + **{_po_planned:,}u** dự kiến" if _po_planned else ""))
+        for i, (q, _e) in enumerate(it_batches):
+            if q and _e < datetime.date.today():
+                st.warning(f"⚠️ Lô {i+1} In-transfer: ngày vào ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng.")
+        for i, (q, _e, p) in enumerate(po_batches):
+            if q and not p and _e < datetime.date.today():
+                st.warning(f"⚠️ Lô {i+1} NCC: ETA ({_e:%d/%m/%y}) ĐÃ QUA — kiểm hàng về / cập nhật lại.")
+        avail_now = fba+reserved+transfer+awd
+        st.metric("Bán được ngay (FBA+Reserved)", f"{fba+reserved:,}", help=f"Tổng gồm đang về: {avail_now:,}")
+        if sd.get("velocity_sb"):
+            _dl = sd.get("days_left_sb")
+            st.caption(f"Sellerboard: velocity {sd['velocity_sb']}/ngày"
+                       + (f" · còn ~{int(_dl)} ngày tồn (Sellerboard ước tính)" if _dl else ""))
+        if sd and fba+reserved == 0:
+            st.warning("Bán-được-ngay (FBA+Reserved) = 0 → cháy hàng, chờ lô đang về.")
 
     st.divider(); st.header("Forecast")
     method = st.selectbox("Phương pháp (seed Total unit)", list(FC_NOTES.keys()))
@@ -306,15 +312,39 @@ with st.sidebar:
     fut_tacos = st.number_input("TACoS giả định %", 0.0, 200.0, 0.0, step=1.0, help="0 = TB 4 tuần gần")
     show_insample = st.checkbox("Hiện 'Dự báo (in-sample)'", value=True,
                                 help="Đường/dòng mà phương pháp 'dự' cho quá khứ — để so với bán thực. Tắt nếu rối.")
-    st.divider(); st.header("Restock (khi nào đặt, đặt bao nhiêu)")
-    st.caption("Lead time = ngày từ lúc đặt tới khi vào bán được. Target = muốn luôn đủ hàng bán bao nhiêu ngày. "
-               "→ ra 'Đặt ~ Xu' và 'phải đặt trước ngày…'")
-    r1, r2 = st.columns(2)
-    lead_time = r1.number_input("Lead time (ngày)", 0, value=45, step=5)
-    target_cover = r2.number_input("Target cover (ngày)", 0, value=60, step=5)
-    buffer_days = st.number_input("Buffer / Safety (ngày)", 0, value=14, step=5,
-                                  help="Số ngày hàng dự phòng — đệm phòng bán nhanh hơn / lô về trễ. "
-                                       "Safety = buffer × velocity; Reorder = lead_time × velocity + Safety.")
+    with st.expander("🔁 Restock — khi nào đặt, đặt bao nhiêu", expanded=False):
+        st.caption("Lead time = ngày từ lúc đặt tới khi vào bán được. Target = muốn luôn đủ hàng bán bao nhiêu ngày. "
+                   "→ ra 'Đặt ~ Xu' và 'phải đặt trước ngày…'")
+        # Lead time theo PRODUCT STYLE: prefill từ style của SKU, sửa → 💾 lưu cho CẢ style.
+        _style = None
+        if sku:
+            try:
+                _style = (load_product(sku) or {}).get("style")
+            except Exception:
+                _style = None
+        _saved_lt = None
+        if _style:
+            try:
+                _saved_lt = ds.load_style_lead_time(_style)
+            except Exception:
+                _saved_lt = None
+        _lt_def = int(_saved_lt) if _saved_lt is not None else 45
+        r1, r2 = st.columns(2)
+        lead_time = r1.number_input("Lead time (ngày)", 0, value=_lt_def, step=5, key=f"lt_{sku}")
+        target_cover = r2.number_input("Target cover (ngày)", 0, value=60, step=5)
+        buffer_days = st.number_input("Buffer / Safety (ngày)", 0, value=14, step=5,
+                                      help="Số ngày hàng dự phòng — đệm phòng bán nhanh hơn / lô về trễ. "
+                                           "Safety = buffer × velocity; Reorder = lead_time × velocity + Safety.")
+        if _style:
+            st.caption(f"⏱ Lead time theo **style: {_style}** (dùng chung mọi SKU cùng style).")
+            if lead_time != _lt_def and st.button(f"💾 Lưu lead time {int(lead_time)}d cho style này",
+                                                  key=f"savelt_{_style}"):
+                try:
+                    ds.save_style_lead_time(_style, lead_time); st.success("✓ đã lưu lead time cho style")
+                except Exception as _e:
+                    st.error(f"Lưu lỗi: {_e}")
+        else:
+            st.caption("SKU chưa có product_style_mkt → lead time dùng tạm, không lưu theo style.")
 
 if not sku:
     st.info("Nhập SKU ở thanh bên để bắt đầu."); st.stop()

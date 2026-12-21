@@ -699,11 +699,15 @@ c[2].metric(f"Đặt ~ phủ {target_cover}d", f"{need_qty:,} u")
 # ── CHARTS
 st.markdown("### Biểu đồ (có forecast)")
 # Tick mức ngang + nút giải thích — để NGAY TRÊN chart cho dễ nhìn.
-_lc1, _lc2, _lc3, _lc4 = st.columns([1, 1, 1, 2])
-show_ideal = _lc1.checkbox("Ideal", value=True, help="= Target cover × velocity (mức tồn mục tiêu).")
-show_reorder = _lc2.checkbox("Reorder", value=True, help="= lead_time × velocity + Safety. Chạm mức này → đặt ngay.")
-show_safety = _lc3.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu.")
-with _lc4.popover("❓ Giải thích", width="stretch"):
+_lc1, _lc2, _lc3, _lc4, _lc5 = st.columns([1, 1, 1, 1.4, 1.4])
+show_reorder = _lc1.checkbox("Reorder", value=True, help="= (lead_time + buffer) × velocity. Chạm mức này → đặt ngay.")
+show_safety = _lc2.checkbox("Safety", value=True, help="= buffer × velocity. Mức đệm tối thiểu.")
+show_ideal = _lc3.checkbox("Ideal", value=False,
+                           help="= Target cover × velocity. Mặc định tắt vì hay TRÙNG Reorder khi Target ≈ lead+buffer; "
+                                "bật khi Target cover dài hơn (mùa cao điểm).")
+show_ly_sales = _lc4.checkbox("Bán năm ngoái", value=False,
+                              help="Đường xám liền = units bán cùng kỳ NĂM NGOÁI (để so sánh nhịp).")
+with _lc5.popover("❓ Giải thích", width="stretch"):
     st.markdown(
         "#### Chỉ số & cách tính\n"
         "- **Velocity (bán/ngày)** = TB units bán **4 tuần trọn gần nhất** ÷ 7.\n"
@@ -757,6 +761,12 @@ figs.add_trace(go.Scatter(x=px, y=hist["units"], name="Bán (thực)", yaxis="y2
 figs.add_trace(go.Scatter(x=[px.iloc[-1]]+list(fx), y=[hist["units"].iloc[-1]]+list(proj_df["units"]),
     name="Bán (dự báo)", yaxis="y2", mode="lines+markers", line=dict(color="#222", width=2, dash="dash"),
     hovertemplate="Bán dự báo: %{y:,.0f}u<extra></extra>"))
+if show_ly_sales:   # Sales cùng kỳ NĂM NGOÁI (đường xám liền) — so sánh nhịp
+    _lyx = list(px) + list(fx)
+    _lyy = [yoy_u.get(pd.Timestamp(d).strftime("%Y-%m-%d")) for d in _lyx]
+    figs.add_trace(go.Scatter(x=_lyx, y=_lyy, name="Bán năm ngoái", yaxis="y2",
+        mode="lines", line=dict(color="#9e9e9e", width=2), connectgaps=False,
+        hovertemplate="Bán năm ngoái: %{y:,.0f}u<extra></extra>"))
 # Đường in-sample của method trên LỊCH SỬ (so với "Bán thực" → quá khứ lệch nhiều không)
 if show_insample and any(v is not None for v in bc_units):
     figs.add_trace(go.Scatter(x=px, y=bc_units, name="Dự báo (in-sample)", yaxis="y2",

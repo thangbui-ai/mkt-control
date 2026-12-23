@@ -331,6 +331,19 @@ def build():
     print(f"  rows={info[2]}  date {info[1]} -> {info[0]}  synced {info[3]}")
 
 # ---------------- UPLOAD lên Supabase Storage (ghi đè) ----------------
+def _storage_urlopen(req, timeout=300, tries=4):
+    # Supabase Storage thỉnh thoảng trả 5xx (vd 544) — retry server-side error + loi mang.
+    for i in range(tries):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except (urllib.error.HTTPError, urllib.error.URLError) as e:
+            code = getattr(e, "code", None)
+            if (code is not None and code < 500) or i == tries - 1:
+                raise  # 4xx (sai key/path...) thi khoi retry; het luot thi raise
+            wait = 10 * (i + 1)
+            print(f"  !! Storage loi {code or e.reason}, retry {i+1}/{tries-1} sau {wait}s")
+            time.sleep(wait)
+
 def upload_to_storage():
     url = (os.environ.get("SUPABASE_URL") or f"https://{REF}.supabase.co").rstrip("/")
     key = os.environ.get("SUPABASE_SERVICE_KEY")
@@ -343,7 +356,7 @@ def upload_to_storage():
         f"{url}/storage/v1/object/{bucket}/{obj}", data=data, method="POST",
         headers={"Authorization": f"Bearer {key}", "apikey": key,
                  "Content-Type": "application/octet-stream", "x-upsert": "true"})
-    r = urllib.request.urlopen(req, timeout=300)
+    r = _storage_urlopen(req, timeout=300)
     print(f"  upload Storage: HTTP {r.status} -> {bucket}/{obj} ({len(data)/1e6:.1f} MB)")
 
 def download_from_storage():
@@ -354,7 +367,7 @@ def download_from_storage():
     obj = os.environ.get("TRACKING_DB_OBJECT", "tacos.duckdb")
     req = urllib.request.Request(f"{url}/storage/v1/object/{bucket}/{obj}",
         headers={"Authorization": f"Bearer {key}", "apikey": key})
-    data = urllib.request.urlopen(req, timeout=300).read()
+    data = _storage_urlopen(req, timeout=300).read()
     os.makedirs(DATA, exist_ok=True)
     with open(DB, "wb") as fh: fh.write(data)
     print(f"  tai Storage: {len(data)/1e6:.1f} MB -> duckdb cu")

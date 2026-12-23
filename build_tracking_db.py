@@ -101,18 +101,12 @@ def pull_mcp():
                    "summarized_product_status,ads_specialist,product_channel_id FROM public.multi_channel_products")
 
 def pull_status_changes():
-    # mốc ĐỔI status point-in-time per (sku, KÊNH) — channel = 3 token cuối product_channel_id (vd AMZ-US-HK03).
-    # Tách theo kênh để sale US lấy đúng status US, KHÔNG bị kênh khác (UK Delete...) đè qua min() toàn SKU.
+    # Mốc ĐỔI status point-in-time per (sku, KÊNH). Đọc từ Materialized View
+    # public.product_status_changes (pg_cron REFRESH mỗi ngày 05:30 UTC) thay vì tự
+    # xay 1.12M dòng product_status_history mỗi lần chạy (~10 phút). Output 4 cột y hệt cũ.
     return dbquery(
-        "WITH base AS (SELECT sku, "
-        " array_to_string((string_to_array(product_channel_id,'-'))"
-        "   [(array_length(string_to_array(product_channel_id,'-'),1)-2):], '-') AS channel, "
-        " captured_at, summarized_product_status AS status "
-        " FROM public.product_status_history WHERE sku IS NOT NULL AND product_channel_id IS NOT NULL), "
-        "daily AS (SELECT sku, channel, captured_at, min(status) AS status FROM base GROUP BY 1,2,3), "
-        "chg AS (SELECT sku, channel, captured_at, status, "
-        " lag(status) OVER (PARTITION BY sku, channel ORDER BY captured_at) AS prev FROM daily) "
-        "SELECT sku, channel, captured_at, status FROM chg WHERE prev IS DISTINCT FROM status "
+        "SELECT sku, channel, captured_at, status "
+        "FROM public.product_status_changes "
         "ORDER BY sku, channel, captured_at")
 
 # ---- Lark "Product US PPC" base (Hero/A watchlist: Score/Status/velocity/stock/PPC, US) ----
